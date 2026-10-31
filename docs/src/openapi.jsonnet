@@ -7,6 +7,7 @@ local Post = import 'lib/post.jsonnet';
 local Put = import 'lib/put.jsonnet';
 
 local ParamPath = import 'lib/path.param.jsonnet';
+local Conditional = import 'lib/conditional.jsonnet';
 
 local TargetingShared = importstr 'lib/descriptions/targeting.md';
 local GetShared = TargetingShared + '\n' + importstr 'lib/descriptions/get-shared.md';
@@ -130,14 +131,27 @@ std.manifestYamlDoc(
     components: {
       securitySchemes: {
         apiKeyAuth: {
-          description: 'The API_KEY the server was started with, or the key it generated\nand logged on first start (kept in data.json in its data directory).\n',
+          description: 'The API_KEY the server was started with, or the key it generated\nand logged on first start (kept in data.json in its data directory).\n\nFailed authentication is throttled. A source that presents a wrong credential -- an incorrect API key, or an invalid, expired or spent signed URL -- ten times within a minute has its further wrong credentials refused with `429` (error code `42901`) and a `Retry-After` header until the minute is up. Requests that carry the correct key or a valid signed URL are never counted or delayed, and neither are requests that present no credential at all; they are answered `401` (or, on the routes that need no authentication, served) exactly as before. The count is kept in memory per connecting address and does not survive a restart. Behind a reverse proxy every client connects from the proxy address, so wrong keys from one client throttle wrong keys from all of them.\n',
           type: 'http',
           scheme: 'bearer',
+        },
+      },
+      responses: {
+        TooManyAuthenticationFailures: {
+          description: 'This source has presented too many wrong credentials -- incorrect API keys, or invalid, expired or spent signed URLs -- within the current window, and this request presented another. `Retry-After` says how many seconds remain. Any authenticated route can answer this way; a request carrying the correct API key or a valid signed URL never does.',
+          headers: {
+            'Retry-After': {
+              description: 'Seconds until the window ends and wrong credentials are answered `401` again.',
+              schema: { type: 'integer' },
+            },
+          },
+          content: { 'application/json': { schema: { '$ref': '#/components/schemas/Error' } } },
         },
       },
       schemas: {
         NoteJson: {
           type: 'object',
+          description: "A note's content and metadata. `links`, `backlinks`, and `unresolvedLinks` reflect the server's link index as it stands when the note is read. The server indexes the whole folder before it starts listening, and updates the index as files change; `state.metadataCache` on `GET /` reports when it last did.",
           required: [
             'tags',
             'frontmatter',
@@ -185,24 +199,29 @@ std.manifestYamlDoc(
             },
             links: {
               type: 'array',
-              description: 'Vault-relative paths of files this file links to.',
+              description: "Vault-relative paths of files this file links to, as the link index currently has them.",
               items: {
                 type: 'string',
               },
             },
             backlinks: {
               type: 'array',
-              description: 'Vault-relative paths of files that link to this file.',
+              description: "Vault-relative paths of files that link to this file, as the link index currently has them.",
               items: {
                 type: 'string',
               },
             },
             unresolvedLinks: {
               type: 'array',
-              description: 'Link text found in this file that does not resolve to an existing vault file.',
+              description: "Link text found in this file that does not resolve to an existing vault file, as the link index currently has it.",
               items: {
                 type: 'string',
               },
+            },
+            version: {
+              type: 'string',
+              description: 'The file\'s version token, computed from the `content` returned beside it: the same value as its `ETag` and its document map\'s `version`. Send it as `If-Match` (quoted or bare) on a write to make the write fail, rather than overwrite a change made in between, if the file has changed.',
+              example: 'a1b2c3',
             },
           },
         },
@@ -282,7 +301,7 @@ std.manifestYamlDoc(
           summary: 'Return the content of a single file in your vault.\n',
           description: (importstr 'lib/descriptions/vault-file-get.md') + '\n' + GetShared,
           parameters: [ParamPath] + super.parameters + SignedUrlParams + [DownloadParam],
-        },
+        } + Conditional.Read(['200']),
         put: Put + WithResolvedContentLocation(['200']) + WithConfigDirForbidden {
           tags: [
             'Vault Files',
@@ -290,7 +309,7 @@ std.manifestYamlDoc(
           summary: 'Create a new file in your vault or update the content of an existing one.\n',
           description: 'Creates a new file in your vault or updates the content of an existing one if the specified file already exists.\n\nAny content type is accepted: a request body that is not text or JSON is stored as raw bytes, so attachments -- images, PDFs, audio -- can be uploaded here as well as notes. A body sent with no `Content-Type` at all is treated as `application/octet-stream` and stored as raw bytes, which is what RFC 9110 allows. There is no size limit beyond the request-size cap.\n\nA signed upload URL (`?sig=…&exp=…&n=…`, from the MCP `vault_get_upload_url` tool) authenticates a single whole-file `PUT` in place of the `Authorization` header; the link is consumed by the request that succeeds. A signed `PUT` stores exactly the bytes sent, whatever `Content-Type` it declares -- it is not routed through the JSON or text parsers, which would otherwise reparse and re-serialize the body. It authorizes a whole-file write only: a request that also targets part of the document, through `Target-Type`/`Target` headers or through `/heading`, `/block` or `/frontmatter` path elements, is refused.\n\n' + PutShared,
           parameters: [ParamPath] + super.parameters + SignedUrlParams,
-        },
+        } + Conditional.Write(['200', '204']),
         post: Post + WithResolvedContentLocation(['200']) + WithConfigDirForbidden {
           tags: [
             'Vault Files',
@@ -298,7 +317,7 @@ std.manifestYamlDoc(
           summary: 'Append content to a new or existing file.\n',
           description: (importstr 'lib/descriptions/vault-file-post.md') + '\n' + PostShared,
           parameters: [ParamPath] + super.parameters,
-        },
+        } + Conditional.Write(['200', '204']),
         patch: Patch + WithResolvedContentLocation(['200']) + WithConfigDirForbidden {
           tags: [
             'Vault Files',
@@ -306,14 +325,14 @@ std.manifestYamlDoc(
           summary: 'Partially update content in an existing note.\n',
           description: PatchDescription('an existing note'),
           parameters: [ParamPath] + super.parameters,
-        },
+        } + Conditional.Write(['200']),
         additionalOperations: {
           move: Move + WithConfigDirForbidden {
             parameters: Move.parameters + [ParamPath],
-          },
+          } + Conditional.Write([], [Conditional.ifMatch]),
           copy: Copy + WithConfigDirForbidden {
             parameters: Copy.parameters + [ParamPath],
-          },
+          } + Conditional.Write([], [Conditional.ifMatch]),
         },
         delete: Delete + WithConfigDirForbidden {
           tags: [
@@ -321,7 +340,7 @@ std.manifestYamlDoc(
           ],
           summary: 'Delete a particular file in your vault.\n',
           parameters: Delete.parameters + [ParamPath],
-        },
+        } + Conditional.Write([], [Conditional.ifMatch]),
       },
       '/vault/': {
         get: {
@@ -592,10 +611,36 @@ std.manifestYamlDoc(
                 default: 100,
               },
             },
+            {
+              name: 'maxResults',
+              'in': 'query',
+              description: 'The most files to return. The highest-scoring files are kept, and the `Total-Results` header gives how many matched in all. Unlimited when absent.',
+              required: false,
+              schema: {
+                type: 'integer',
+                minimum: 1,
+              },
+            },
+            {
+              name: 'maxMatchesPerFile',
+              'in': 'query',
+              description: "The most matches to return for each file, in document order. Each file's `totalMatches` gives how many it had in all. Unlimited when absent. A query containing a common word can match thousands of times in a single file; this keeps such a result a manageable size.",
+              required: false,
+              schema: {
+                type: 'integer',
+                minimum: 1,
+              },
+            },
           ],
           responses: {
             '200': {
               description: 'Success',
+              headers: {
+                'Total-Results': {
+                  description: 'How many files matched in all. Larger than the number of items returned when `maxResults` left some out.',
+                  schema: { type: 'integer' },
+                },
+              },
               content: {
                 'application/json': {
                   schema: {
@@ -609,6 +654,10 @@ std.manifestYamlDoc(
                         },
                         score: {
                           type: 'number',
+                        },
+                        totalMatches: {
+                          type: 'number',
+                          description: 'How many matches the file had in all. Larger than the length of `matches` when `maxMatchesPerFile` left some out.',
                         },
                         matches: {
                           type: 'array',
@@ -645,6 +694,10 @@ std.manifestYamlDoc(
                   },
                 },
               },
+            },
+            '400': {
+              description: 'No `query` parameter, or a `maxResults` or `maxMatchesPerFile` that is not a single positive integer.',
+              content: { 'application/json': { schema: { '$ref': '#/components/schemas/Error' } } },
             },
           },
         },
@@ -787,6 +840,7 @@ std.manifestYamlDoc(
               description: 'No API key, and no valid signature for this subscription.',
               content: { 'application/json': { schema: { '$ref': '#/components/schemas/Error' } } },
             },
+            '429': { '$ref': '#/components/responses/TooManyAuthenticationFailures' },
             '404': {
               description: 'No such subscription for this emitter and event, or it has expired.',
               content: { 'application/json': { schema: { '$ref': '#/components/schemas/Error' } } },
@@ -804,7 +858,7 @@ std.manifestYamlDoc(
             'System',
           ],
           summary: 'Returns basic details about the server.\n',
-          description: 'Returns basic details about the server as well as your authentication status.\n\nThis is the only API request that does *not* require authentication.\n',
+          description: importstr 'lib/descriptions/root-get.md',
           responses: {
             '200': {
               description: 'Success',
@@ -812,8 +866,9 @@ std.manifestYamlDoc(
                 'application/json': {
                   schema: {
                     type: 'object',
+                    required: ['status', 'versions', 'service', 'authenticated'],
                     properties: {
-                      ok: {
+                      status: {
                         type: 'string',
                         description: "'OK'",
                       },
@@ -838,11 +893,95 @@ std.manifestYamlDoc(
                         type: 'boolean',
                         description: 'Is your current request authenticated?',
                       },
+                      certificateInfo: {
+                        type: 'object',
+                        description: 'Authenticated requests only. Facts about the certificate the HTTPS server presents.',
+                        required: ['validityDays', 'regenerateRecommended', 'regenerateReason'],
+                        properties: {
+                          validityDays: {
+                            type: 'number',
+                            description: 'Days until the certificate expires.',
+                          },
+                          regenerateRecommended: {
+                            type: 'boolean',
+                            description: 'Whether the certificate material predates a standard the plugin now follows and should be regenerated from the settings tab.',
+                          },
+                          regenerateReason: {
+                            type: ['string', 'null'],
+                            description: 'Why regeneration is recommended, or null when it is not. `ca-used-as-leaf` means the installation still serves a single self-signed certificate generated before the plugin began issuing a separate certificate authority.',
+                          },
+                        },
+                      },
+                      apiExtensions: {
+                        type: 'array',
+                        description: 'Authenticated requests only. Every plugin registered with the extension API: its manifest, plus the routes and MCP tools it has added.',
+                        items: {
+                          type: 'object',
+                          required: ['id', 'name', 'version', 'routes', 'mcpTools'],
+                          properties: {
+                            id: { type: 'string' },
+                            name: { type: 'string' },
+                            version: { type: 'string' },
+                            routes: {
+                              type: 'array',
+                              items: {
+                                type: 'object',
+                                required: ['path', 'authenticated'],
+                                properties: {
+                                  path: { type: 'string' },
+                                  authenticated: {
+                                    type: 'boolean',
+                                    description: 'Whether the route requires the API key.',
+                                  },
+                                },
+                              },
+                            },
+                            mcpTools: {
+                              type: 'array',
+                              items: { type: 'string' },
+                            },
+                          },
+                        },
+                      },
+                      state: {
+                        type: 'object',
+                        description: "Authenticated requests only. Observations, by namespace, that a client reads to decide whether to proceed; the server attaches no verdict. `metadataCache` is the server's own, and the only key this server publishes.",
+                        required: ['metadataCache'],
+                        properties: {
+                          metadataCache: {
+                            type: 'object',
+                            description: "When the link index last changed. The server indexes the whole folder before it starts listening, so the index is complete from the first request; these timestamps record updates after that, made through the API, the file watcher or a rescan.",
+                            required: ['listeningSince', 'lastResolvedAt', 'lastActivityAt'],
+                            properties: {
+                              listeningSince: {
+                                type: 'string',
+                                format: 'date-time',
+                                description: 'When the server started. The other two fields describe the window starting here.',
+                              },
+                              lastResolvedAt: {
+                                type: ['string', 'null'],
+                                format: 'date-time',
+                                description: "When the link index last finished updating (the metadata cache's `resolved` event), or null if it has not changed since `listeningSince`.",
+                              },
+                              lastActivityAt: {
+                                type: ['string', 'null'],
+                                format: 'date-time',
+                                description: "When the metadata cache last fired `changed`, `resolve`, or `resolved`, or null if none since `listeningSince`.",
+                              },
+                            },
+                          },
+                        },
+                        additionalProperties: {
+                          type: ['object', 'null'],
+                          description: "Unused by this server, which runs no extension plugins.",
+                        },
+                      },
                     },
                   },
                 },
               },
             },
+            '429': { '$ref': '#/components/responses/TooManyAuthenticationFailures' },
           },
         },
       },
@@ -947,6 +1086,7 @@ std.manifestYamlDoc(
                 },
               },
             },
+            '429': { '$ref': '#/components/responses/TooManyAuthenticationFailures' },
           },
         },
         post: {
@@ -1140,6 +1280,7 @@ std.manifestYamlDoc(
                 },
               },
             },
+            '429': { '$ref': '#/components/responses/TooManyAuthenticationFailures' },
             '404': {
               description: 'Session not found. The `Mcp-Session-Id` header names a session that has ended; hand-shake again with `initialize`.',
               content: {

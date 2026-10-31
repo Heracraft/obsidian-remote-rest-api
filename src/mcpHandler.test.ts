@@ -24,6 +24,8 @@ import { UrlSigner } from "./signedUrls";
 import type { EventStreams } from "./events";
 import { ImageScaler, MaximumImageEdge } from "./imageScaling";
 import { LocalRestApiSettings } from "./types";
+import { versionOf } from "markdown-patch-2";
+import { PreconditionFailedError } from "./conditionalRequests";
 import { DataAdapter, FileSystemAdapter, TFile } from "../mocks/obsidian";
 import { fakeRealpath } from "../mocks/disk";
 import * as fs from "fs";
@@ -117,7 +119,10 @@ function makeMockOps() {
       .mockResolvedValue([{ filename: "a.md", result: true }]),
     simpleSearch: jest
       .fn()
-      .mockResolvedValue([{ filename: "a.md", score: 1, matches: [] }]),
+      .mockResolvedValue({
+        results: [{ filename: "a.md", score: 1, matches: [], totalMatches: 0 }],
+        totalResults: 1,
+      }),
     getAllTags: jest.fn().mockReturnValue([{ name: "todo", count: 3 }]),
     moveVaultFile: jest.fn().mockResolvedValue(""),
     copyVaultFile: jest.fn().mockResolvedValue(""),
@@ -261,6 +266,29 @@ describe("McpHandler", () => {
     const extended = (await read(uri)).contents[0].text;
     expect(extended).toContain("/widgets/:");
     expect(extended).toContain("x-obsidian-extension: widget-plugin");
+  });
+
+  test("registers the server-status resource when given a way to read the server's status", async () => {
+    registerResource.mockClear();
+    const status = { status: "OK", authenticated: true, state: { metadataCache: { lastResolvedAt: null } } };
+    const serverStatus = jest.fn(async () => status);
+    buildServer(new McpHandler(ops, DEFAULT_SETTINGS, { serverStatus }));
+
+    const call = registerResource.mock.calls.find(([name]) => name === "server-status") as
+      | [string, string, { mimeType?: string; description?: string }, (uri: URL) => Promise<{ contents: { mimeType?: string; text: string }[]; ttlMs?: number }>]
+      | undefined;
+    expect(call).toBeDefined();
+    const [, uri, meta, read] = call;
+    expect(uri).toBe("obsidian://local-rest-api/status");
+    expect(meta.mimeType).toBe("application/json");
+    expect(meta.description).toMatch(/GET \//);
+
+    const result = await read(new URL(uri));
+    expect(serverStatus).toHaveBeenCalledTimes(1);
+    expect(result.contents[0].mimeType).toBe("application/json");
+    expect(JSON.parse(result.contents[0].text)).toEqual(status);
+    // Status is read to be acted on now; a cached copy would defeat polling it.
+    expect(result.ttlMs).toBe(0);
   });
 
   // ---- tool registration --------------------------------------------------
@@ -667,8 +695,95 @@ describe("McpHandler", () => {
   test("vault_write calls writeFileContent and returns OK", async () => {
     const cb = getToolCallback("vault_write");
     const result = await cb({ path: "out.md", content: "hello" });
-    expect(ops.writeFileContent).toHaveBeenCalledWith("out.md", "hello");
+    expect(ops.writeFileContent).toHaveBeenCalledWith("out.md", "hello", undefined);
     expect(parseText(result).message).toBe("OK");
+  });
+
+  // ---- conditional writes --------------------------------------------------
+
+  describe("conditional writes", () => {
+    const TOKEN = [{ opaque: "a1b2c3", weak: false }];
+
+    test("vault_write passes ifMatch and ifNoneMatch through, parsed, and returns the new version", async () => {
+      ops.writeFileContent.mockResolvedValue("d4e5f6");
+      const result = await getToolCallback("vault_write")({
+        path: "out.md",
+        content: "hello",
+        ifMatch: "a1b2c3",
+        ifNoneMatch: "*",
+      });
+      expect(ops.writeFileContent).toHaveBeenCalledWith("out.md", "hello", {
+        ifMatch: TOKEN,
+        ifNoneMatch: "*",
+      });
+      expect(parseText(result)).toEqual({ message: "OK", version: "d4e5f6" });
+    });
+
+    test.each([['"a1b2c3"'], ["a1b2c3"]])(
+      "vault_write accepts ifMatch %s quoted or bare",
+      async (ifMatch) => {
+        await getToolCallback("vault_write")({ path: "out.md", content: "x", ifMatch });
+        expect(ops.writeFileContent).toHaveBeenCalledWith("out.md", "x", { ifMatch: TOKEN });
+      },
+    );
+
+    test("vault_write accepts ifMatch '*'", async () => {
+      await getToolCallback("vault_write")({ path: "out.md", content: "x", ifMatch: "*" });
+      expect(ops.writeFileContent).toHaveBeenCalledWith("out.md", "x", { ifMatch: "*" });
+    });
+
+    test("a malformed ifMatch is refused before anything is written", async () => {
+      await expect(
+        getToolCallback("vault_write")({ path: "out.md", content: "x", ifMatch: 'W/unquoted' }),
+      ).rejects.toThrow(/ifMatch must be a version token/);
+      expect(ops.writeFileContent).not.toHaveBeenCalled();
+    });
+
+    test("vault_append passes preconditions through and returns the new version", async () => {
+      ops.appendFileContent.mockResolvedValue("d4e5f6");
+      const result = await getToolCallback("vault_append")({
+        path: "out.md",
+        content: "more",
+        ifMatch: "a1b2c3",
+      });
+      expect(ops.appendFileContent).toHaveBeenCalledWith("out.md", "more", { ifMatch: TOKEN });
+      expect(parseText(result).version).toBe("d4e5f6");
+    });
+
+    test("vault_delete passes ifMatch through", async () => {
+      await getToolCallback("vault_delete")({ path: "old.md", ifMatch: "a1b2c3" });
+      expect(ops.deleteVaultFile).toHaveBeenCalledWith("old.md", false, { ifMatch: TOKEN });
+    });
+
+    test.each([
+      ["vault_move", "moveVaultFile"],
+      ["vault_copy", "copyVaultFile"],
+    ] as const)("%s passes ifMatch through for the source", async (tool, method) => {
+      ops[method].mockResolvedValue("b.md");
+      await getToolCallback(tool)({ path: "a.md", destination: "b.md", ifMatch: "a1b2c3" });
+      expect(ops[method]).toHaveBeenCalledWith("a.md", "b.md", false, { ifMatch: TOKEN });
+    });
+
+    test("a failed precondition surfaces as a tool error", async () => {
+      ops.writeFileContent.mockRejectedValue(
+        new PreconditionFailedError('If-Match named "a1b2c3", but the file is now at version "d4e5f6".'),
+      );
+      await expect(
+        getToolCallback("vault_write")({ path: "out.md", content: "x", ifMatch: "a1b2c3" }),
+      ).rejects.toThrow(/now at version "d4e5f6"/);
+    });
+
+    test("vault_patch returns the patched document's version", async () => {
+      ops.patchFileSectionMdp2.mockResolvedValueOnce({ document: "# A\n\nx\n", warnings: [] });
+      const result = await getToolCallback("vault_patch")({
+        path: "out.md",
+        targetType: "heading",
+        target: ["A"],
+        operation: "append",
+        content: "x\n",
+      });
+      expect(parseText(result)).toEqual({ message: "OK", version: versionOf("# A\n\nx\n") });
+    });
   });
 
   // ---- vault_read_binary and the signed-URL tools --------------------------
@@ -1479,7 +1594,7 @@ describe("McpHandler", () => {
   test("vault_append calls appendFileContent and returns OK", async () => {
     const cb = getToolCallback("vault_append");
     const result = await cb({ path: "out.md", content: "\nmore" });
-    expect(ops.appendFileContent).toHaveBeenCalledWith("out.md", "\nmore");
+    expect(ops.appendFileContent).toHaveBeenCalledWith("out.md", "\nmore", undefined);
     expect(parseText(result).message).toBe("OK");
   });
 
@@ -1767,14 +1882,14 @@ describe("McpHandler", () => {
   test("vault_delete calls deleteVaultFile and returns OK, defaulting to trash", async () => {
     const cb = getToolCallback("vault_delete");
     const result = await cb({ path: "old.md" });
-    expect(ops.deleteVaultFile).toHaveBeenCalledWith("old.md", false);
+    expect(ops.deleteVaultFile).toHaveBeenCalledWith("old.md", false, undefined);
     expect(parseText(result).message).toBe("OK");
   });
 
   test("vault_delete passes permanent flag through", async () => {
     const cb = getToolCallback("vault_delete");
     await cb({ path: "old.md", permanent: true });
-    expect(ops.deleteVaultFile).toHaveBeenCalledWith("old.md", true);
+    expect(ops.deleteVaultFile).toHaveBeenCalledWith("old.md", true, undefined);
   });
 
   // ---- vault_move ---------------------------------------------------------
@@ -1784,7 +1899,7 @@ describe("McpHandler", () => {
       ops.moveVaultFile.mockResolvedValue("archive/file.md");
       const cb = getToolCallback("vault_move");
       const result = await cb({ path: "folder/file.md", destination: "archive/file.md" });
-      expect(ops.moveVaultFile).toHaveBeenCalledWith("folder/file.md", "archive/file.md", false);
+      expect(ops.moveVaultFile).toHaveBeenCalledWith("folder/file.md", "archive/file.md", false, undefined);
       const parsed = parseText(result);
       expect(parsed.message).toBe("OK");
       expect(parsed.oldPath).toBe("folder/file.md");
@@ -1795,21 +1910,21 @@ describe("McpHandler", () => {
       ops.moveVaultFile.mockResolvedValue("archive/todo.md");
       const cb = getToolCallback("vault_move");
       const result = await cb({ path: "notes/todo.md", destination: "archive/" });
-      expect(ops.moveVaultFile).toHaveBeenCalledWith("notes/todo.md", "archive/todo.md", false);
+      expect(ops.moveVaultFile).toHaveBeenCalledWith("notes/todo.md", "archive/todo.md", false, undefined);
       expect(parseText(result).newPath).toBe("archive/todo.md");
     });
 
     test("passes allowOverwrite flag", async () => {
       const cb = getToolCallback("vault_move");
       await cb({ path: "a.md", destination: "b.md", allowOverwrite: true });
-      expect(ops.moveVaultFile).toHaveBeenCalledWith("a.md", "b.md", true);
+      expect(ops.moveVaultFile).toHaveBeenCalledWith("a.md", "b.md", true, undefined);
     });
 
     test("empty destination moves to vault root preserving source filename", async () => {
       ops.moveVaultFile.mockResolvedValue("todo.md");
       const cb = getToolCallback("vault_move");
       const result = await cb({ path: "notes/todo.md", destination: "" });
-      expect(ops.moveVaultFile).toHaveBeenCalledWith("notes/todo.md", "todo.md", false);
+      expect(ops.moveVaultFile).toHaveBeenCalledWith("notes/todo.md", "todo.md", false, undefined);
       expect(parseText(result).newPath).toBe("todo.md");
     });
 
@@ -1817,7 +1932,7 @@ describe("McpHandler", () => {
       ops.moveVaultFile.mockResolvedValue("todo.md");
       const cb = getToolCallback("vault_move");
       await cb({ path: "notes/todo.md", destination: "   " });
-      expect(ops.moveVaultFile).toHaveBeenCalledWith("notes/todo.md", "todo.md", false);
+      expect(ops.moveVaultFile).toHaveBeenCalledWith("notes/todo.md", "todo.md", false, undefined);
     });
 
     test("rejects path traversal in destination", async () => {
@@ -1848,7 +1963,7 @@ describe("McpHandler", () => {
       ops.moveVaultFile.mockResolvedValue("archive/notes..md");
       const cb = getToolCallback("vault_move");
       const result = await cb({ path: "a.md", destination: "archive/notes..md" });
-      expect(ops.moveVaultFile).toHaveBeenCalledWith("a.md", "archive/notes..md", false);
+      expect(ops.moveVaultFile).toHaveBeenCalledWith("a.md", "archive/notes..md", false, undefined);
       expect(parseText(result).newPath).toBe("archive/notes..md");
     });
 
@@ -1868,7 +1983,7 @@ describe("McpHandler", () => {
       ops.copyVaultFile.mockResolvedValue("archive/file.md");
       const cb = getToolCallback("vault_copy");
       const result = await cb({ path: "folder/file.md", destination: "archive/file.md" });
-      expect(ops.copyVaultFile).toHaveBeenCalledWith("folder/file.md", "archive/file.md", false);
+      expect(ops.copyVaultFile).toHaveBeenCalledWith("folder/file.md", "archive/file.md", false, undefined);
       const parsed = parseText(result);
       expect(parsed.message).toBe("OK");
       expect(parsed.sourcePath).toBe("folder/file.md");
@@ -1879,21 +1994,21 @@ describe("McpHandler", () => {
       ops.copyVaultFile.mockResolvedValue("archive/todo.md");
       const cb = getToolCallback("vault_copy");
       const result = await cb({ path: "notes/todo.md", destination: "archive/" });
-      expect(ops.copyVaultFile).toHaveBeenCalledWith("notes/todo.md", "archive/todo.md", false);
+      expect(ops.copyVaultFile).toHaveBeenCalledWith("notes/todo.md", "archive/todo.md", false, undefined);
       expect(parseText(result).newPath).toBe("archive/todo.md");
     });
 
     test("passes allowOverwrite flag", async () => {
       const cb = getToolCallback("vault_copy");
       await cb({ path: "a.md", destination: "b.md", allowOverwrite: true });
-      expect(ops.copyVaultFile).toHaveBeenCalledWith("a.md", "b.md", true);
+      expect(ops.copyVaultFile).toHaveBeenCalledWith("a.md", "b.md", true, undefined);
     });
 
     test("empty destination copies to vault root preserving source filename", async () => {
       ops.copyVaultFile.mockResolvedValue("todo.md");
       const cb = getToolCallback("vault_copy");
       const result = await cb({ path: "notes/todo.md", destination: "" });
-      expect(ops.copyVaultFile).toHaveBeenCalledWith("notes/todo.md", "todo.md", false);
+      expect(ops.copyVaultFile).toHaveBeenCalledWith("notes/todo.md", "todo.md", false, undefined);
       expect(parseText(result).newPath).toBe("todo.md");
     });
 
@@ -1917,7 +2032,7 @@ describe("McpHandler", () => {
       ops.copyVaultFile.mockResolvedValue("archive/notes..md");
       const cb = getToolCallback("vault_copy");
       const result = await cb({ path: "a.md", destination: "archive/notes..md" });
-      expect(ops.copyVaultFile).toHaveBeenCalledWith("a.md", "archive/notes..md", false);
+      expect(ops.copyVaultFile).toHaveBeenCalledWith("a.md", "archive/notes..md", false, undefined);
       expect(parseText(result).newPath).toBe("archive/notes..md");
     });
 
@@ -2048,13 +2163,78 @@ describe("McpHandler", () => {
 
   // ---- search_simple ------------------------------------------------------
 
-  test("search_simple calls simpleSearch and returns results", async () => {
+  test("search_simple calls simpleSearch with the default limits and returns results", async () => {
     const cb = getToolCallback("search_simple");
     const result = await cb({ query: "hello", contextLength: 50 });
-    expect(ops.simpleSearch).toHaveBeenCalledWith("hello", 50);
+    expect(ops.simpleSearch).toHaveBeenCalledWith("hello", {
+      contextLength: 50,
+      maxResults: 20,
+      maxMatchesPerFile: 10,
+    });
+    // Nothing was left out, so there is no second block.
     expect(parseText(result)).toEqual(
       expect.arrayContaining([expect.objectContaining({ filename: "a.md" })]),
     );
+  });
+
+  test("search_simple passes explicit limits through", async () => {
+    const cb = getToolCallback("search_simple");
+    await cb({ query: "hello", maxResults: 3, maxMatchesPerFile: 500 });
+    expect(ops.simpleSearch).toHaveBeenCalledWith("hello", {
+      contextLength: undefined,
+      maxResults: 3,
+      maxMatchesPerFile: 500,
+    });
+  });
+
+  test("search_simple's limits must be positive integers", async () => {
+    const call = registerTool.mock.calls.find((c: unknown[]) => c[0] === "search_simple");
+    const { inputSchema } = call?.[1] as {
+      inputSchema: { "~standard": { validate: (value: unknown) => Promise<{ issues?: unknown }> } };
+    };
+    const accepts = async (args: Record<string, unknown>) =>
+      !(await inputSchema["~standard"].validate({ query: "q", ...args })).issues;
+
+    for (const name of ["maxResults", "maxMatchesPerFile"]) {
+      expect(await accepts({ [name]: 5 })).toBe(true);
+      expect(await accepts({})).toBe(true);
+      expect(await accepts({ [name]: 0 })).toBe(false);
+      expect(await accepts({ [name]: 1.5 })).toBe(false);
+    }
+  });
+
+  test("search_simple's contextLength is a bounded, non-negative integer", async () => {
+    const call = registerTool.mock.calls.find((c: unknown[]) => c[0] === "search_simple");
+    const { inputSchema } = call?.[1] as {
+      inputSchema: { "~standard": { validate: (value: unknown) => Promise<{ issues?: unknown }> } };
+    };
+    const accepts = async (args: Record<string, unknown>) =>
+      !(await inputSchema["~standard"].validate({ query: "q", ...args })).issues;
+
+    expect(await accepts({ contextLength: 0 })).toBe(true);
+    expect(await accepts({ contextLength: 500 })).toBe(true);
+    expect(await accepts({ contextLength: 501 })).toBe(false);
+    expect(await accepts({ contextLength: -1 })).toBe(false);
+    expect(await accepts({ contextLength: 1.5 })).toBe(false);
+  });
+
+  test("search_simple says what was left out in a second block", async () => {
+    ops.simpleSearch.mockResolvedValueOnce({
+      results: [
+        { filename: "a.md", score: 2, matches: [], totalMatches: 40 },
+        { filename: "b.md", score: 1, matches: [], totalMatches: 0 },
+      ],
+      totalResults: 7,
+    });
+    const cb = getToolCallback("search_simple");
+    const result = await cb({ query: "the", maxResults: 2 });
+
+    expect(result.content).toHaveLength(2);
+    expect(JSON.parse(result.content[0].text)).toHaveLength(2);
+    expect(result.content[1].text).toMatch(/^\[Search results limited: /);
+    expect(result.content[1].text).toContain("5 more matching files (7 in all)");
+    expect(result.content[1].text).toContain("maxResults=2");
+    expect(result.content[1].text).toContain("1 of the files shown had more than maxMatchesPerFile=10");
   });
 
   // ---- tag_list ----------------------------------------------------------
@@ -2165,6 +2345,28 @@ describe("McpHandler", () => {
         .expect(200);
       expect(resources.body.result.ttlMs).toBe(60_000);
       expect(resources.body.result.cacheScope).toBe("private");
+    });
+
+    test("reads the server-status resource with no cache lifetime", async () => {
+      mcp.close();
+      mcp = new McpHandler(ops, DEFAULT_SETTINGS, {
+        serverStatus: async () => ({ status: "OK", state: {} }),
+      });
+      app = makeApp(mcp);
+      const uri = "obsidian://local-rest-api/status";
+      const res = await request(app)
+        .post("/mcp/")
+        .set("Accept", "application/json, text/event-stream")
+        .set("MCP-Protocol-Version", MODERN_VERSION)
+        .set("Mcp-Method", "resources/read")
+        .set("Mcp-Name", uri)
+        .send(sessionlessRequest(1, "resources/read", { uri }))
+        .expect(200);
+
+      expect(res.body.result.contents[0].mimeType).toBe("application/json");
+      expect(JSON.parse(res.body.result.contents[0].text)).toEqual({ status: "OK", state: {} });
+      expect(res.body.result.ttlMs).toBe(0);
+      expect(res.body.result.cacheScope).toBe("private");
     });
 
     test("reads the openapi-spec resource", async () => {

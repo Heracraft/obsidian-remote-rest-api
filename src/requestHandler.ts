@@ -9,6 +9,7 @@ import forge from "node-forge";
 import express from "express";
 import http from "http";
 import cors, { CorsOptions } from "cors";
+import rateLimit, { MemoryStore, type RateLimitInfo } from "express-rate-limit";
 import mime from "mime-types";
 import responseTime from "response-time";
 import {
@@ -29,6 +30,7 @@ import {
   ReservedDuplicateMarkerError,
   InstructionInputSchema,
   readTarget,
+  versionOf,
 } from "markdown-patch-2";
 import type {
   InstructionInput,
@@ -49,6 +51,11 @@ import {
 import {
 } from "./utils";
 import {
+  formatEntityTag,
+  parseEntityTagCondition,
+  WritePreconditions,
+} from "./conditionalRequests";
+import {
   getCertificateStandardsIssue,
   getCertificateValidityDays,
 } from "./certificates";
@@ -58,6 +65,8 @@ import {
   ERROR_CODE_MESSAGES,
   MCP_SESSIONLESS_PROTOCOL_VERSION,
   MaximumRequestSize,
+  AuthenticationFailureLimit,
+  AuthenticationFailureWindowMs,
 } from "./constants";
 import {
   isContentType,
@@ -85,6 +94,7 @@ import {
   vaultPathIsInConfigDir,
 } from "./vaultPath";
 import { McpHandler } from "./mcpHandler";
+import { MetadataCacheObserver, StateRegistry, clampStateReadTimeout } from "./serverState";
 import { VaultSubresourceRegistry } from "./vaultSubresources";
 import {
   UrlSigner,
@@ -93,6 +103,7 @@ import {
   isSignableMethod,
   normalizeVaultFilePath,
   requestBaseUrl,
+  type SignatureVerdict,
 } from "./signedUrls";
 import {
   EventStreams,
@@ -113,6 +124,8 @@ export const MARKDOWN_PATCH_VERSION_HEADER = "Markdown-Patch-Version";
 // cast at every site.
 interface RequestState {
   signedUrl?: boolean;
+  /** The signer's verdict on this request, computed once; `null` when it carries no signature. */
+  signedUrlVerdict?: SignatureVerdict | null;
 }
 /**
  * Blank the credential-bearing parts of a URL for logging.
@@ -159,8 +172,8 @@ export function encodeVaultPath(path: string): string {
  *
  * `exposedHeaders: "*"` is what lets a browser client read any of the response
  * headers this API sets to tell it something -- `Content-Location`, `Deprecation`,
- * `Markdown-Patch-Warnings`, `Content-Disposition`, `ETag`, `X-Response-Time`, and
- * `Mcp-Session-Id`. Without it the `cors` package omits Access-Control-Expose-Headers
+ * `Markdown-Patch-Warnings`, `Content-Disposition`, `ETag`, `Total-Results`,
+ * `X-Response-Time`, and `Mcp-Session-Id`. Without it the `cors` package omits Access-Control-Expose-Headers
  * altogether and only the seven CORS-safelisted headers are readable from JavaScript.
  *
  * The wildcard is used rather than an enumerated list so a header added later cannot
@@ -209,6 +222,12 @@ export default class RequestHandler {
 
   apiExtensionRouter: express.Router;
   publicApiExtensionRouter: express.Router;
+  /**
+   * The failed-authentication throttle's counter. The library's store sweeps expired
+   * windows on an interval, which `dispose` stops so a plugin reload leaves nothing
+   * behind.
+   */
+  private authenticationFailureStore: MemoryStore | null = null;
   vaultSubresources = new VaultSubresourceRegistry();
   // Holds the implementation type rather than LocalRestApiPublicApi: the `GET /`
   // handler reads getRoutes()/getMcpTools(), which are host-only and therefore
@@ -219,6 +238,9 @@ export default class RequestHandler {
   operations: VaultOperations;
   events: EventStreams;
   mcpHandler: McpHandler;
+  // The host's own contribution to the `state` section of `GET /`, and the extensions'.
+  readonly metadataCacheObserver: MetadataCacheObserver;
+  readonly stateRegistry = new StateRegistry();
   // One signer per handler, so the MCP tools that mint links and the REST middleware
   // that redeems them share a secret — and that secret lives exactly as long as this
   // handler does.
@@ -249,11 +271,15 @@ export default class RequestHandler {
     this.publicApiExtensionRouter = express.Router();
     this.operations = new VaultOperations(this.app, this.settings);
     this.events = new EventStreams(this.app, this.operations);
+    this.metadataCacheObserver = new MetadataCacheObserver(this.app.metadataCache);
     this.mcpHandler = new McpHandler(this.operations, this.settings, {
       signer: this.urlSigner,
       events: this.events,
       openApiSpec: this.openApiSpec,
       ...(options.imageScaler !== undefined ? { imageScaler: options.imageScaler } : {}),
+      // Not called until a client reads the resource, by which time this handler is
+      // fully constructed.
+      serverStatus: () => this.serverStatus(true),
     });
 
     this.api.set("json spaces", 2);
@@ -292,21 +318,20 @@ export default class RequestHandler {
         this.events.removeExtensionEvents(manifest.id);
       },
       (event, definition) => this.events.addExtensionEvent(manifest.id, event, definition),
+      (definition) => this.stateRegistry.add(manifest.id, definition),
     );
     this.apiExtensions.set(manifest.id, { manifest, api });
 
     return api;
   }
 
-  requestIsAuthenticated(req: express.Request): boolean {
-    const authorizationHeader = req.get(
-      this.settings.authorizationHeaderName ?? "Authorization",
-    );
-    if (authorizationHeader === `Bearer ${this.settings.apiKey}`) {
-      return true;
-    }
+  /** The header this server reads its bearer token from, as the request sent it. */
+  private authorizationHeader(req: express.Request): string | undefined {
+    return req.get(this.settings.authorizationHeaderName ?? "Authorization");
+  }
 
-    return false;
+  requestIsAuthenticated(req: express.Request): boolean {
+    return this.authorizationHeader(req) === `Bearer ${this.settings.apiKey}`;
   }
 
   /**
@@ -319,7 +344,17 @@ export default class RequestHandler {
    * request resolves to. Returns null when the request carries no signature at all;
    * otherwise the signer's verdict.
    */
-  private signedUrlVerdict(req: express.Request): "ok" | "expired" | "invalid" | "consumed" | null {
+  private signedUrlVerdict(req: express.Request): SignatureVerdict | null {
+    // Verifying is an HMAC, and the throttle asks the question before the
+    // authentication middleware does, so the answer is computed once per request.
+    const state = res_locals(req);
+    if (state.signedUrlVerdict === undefined) {
+      state.signedUrlVerdict = this.computeSignedUrlVerdict(req);
+    }
+    return state.signedUrlVerdict;
+  }
+
+  private computeSignedUrlVerdict(req: express.Request): SignatureVerdict | null {
     const { sig, exp, n } = req.query;
     // `sig` and `exp` together are what makes this *look* like a signed request; without
     // them it is an ordinary one and falls through to API-key auth, so the absence of
@@ -372,6 +407,46 @@ export default class RequestHandler {
   /** True when the request was authenticated by a signed URL rather than the API key. */
   requestIsSigned(req: express.Request): boolean {
     return res_locals(req).signedUrl === true;
+  }
+
+  /**
+   * Whether the request presents a credential that does not check out.
+   *
+   * This is what the failed-authentication throttle counts and, past the limit,
+   * refuses. A request with the correct API key or a valid signed URL is not a failure;
+   * neither is one that presents nothing at all, because it has made no guess -- it is
+   * answered 401 (or, on the exempt routes, served) exactly as before, however many of
+   * them arrive. Only a request that offers a key or a signature, and offers a wrong one,
+   * counts. That includes a wrong key sent to `GET /`, which answers 200 either way and
+   * would otherwise be the cheapest oracle on the server.
+   *
+   * The answer only means anything on a route that would check the credential, which is
+   * why the limiter sits exactly where those checks sit (see `setupRouter`) and not in
+   * front of an extension's public routes, where a header or `sig`/`exp` pair belongs to
+   * the extension and is no guess against this key.
+   */
+  private credentialIsRejected(req: express.Request): boolean {
+    if (this.requestIsAuthenticated(req)) return false;
+    const verdict = this.signedUrlVerdict(req);
+    if (verdict === "ok") return false;
+    if (verdict !== null) return true;
+    return this.authorizationHeader(req) !== undefined;
+  }
+
+  /**
+   * Release everything the handler keeps running in the background: open MCP
+   * transports, the vault listeners behind the backlinks cache, every event stream and
+   * its listeners, the metadata-cache observer behind `GET /`'s `state`, and the
+   * throttle store's sweep interval. The plugin calls this once on unload, so that a
+   * reload leaves nothing behind; the handler is not reusable after.
+   */
+  dispose(): void {
+    this.mcpHandler.close();
+    this.operations.dispose();
+    this.events.dispose();
+    this.metadataCacheObserver.dispose();
+    this.authenticationFailureStore?.shutdown();
+    this.authenticationFailureStore = null;
   }
 
   async authenticationMiddleware(
@@ -500,7 +575,19 @@ export default class RequestHandler {
     res.status(this.getStatusCode({ statusCode, errorCode })).json(response);
   }
 
-  root(req: express.Request, res: express.Response): void {
+  async root(req: express.Request, res: express.Response): Promise<void> {
+    res.status(200).json(await this.serverStatus(this.requestIsAuthenticated(req)));
+  }
+
+  /**
+   * The `GET /` document, which the MCP `server-status` resource also serves.
+   *
+   * `certificateInfo`, `apiExtensions`, and `state` are withheld from an
+   * unauthenticated caller: `GET /` is the one route that answers without the API key,
+   * and these three describe the installation, the plugins in it, and when its owner
+   * was last active. An extension that wants a public signal has `addPublicRoute`.
+   */
+  async serverStatus(authenticated: boolean): Promise<Record<string, unknown>> {
     let certificate: forge.pki.Certificate | undefined;
     try {
       if (this.settings.crypto?.cert) {
@@ -514,7 +601,7 @@ export default class RequestHandler {
       ? getCertificateStandardsIssue(certificate)
       : null;
 
-    res.status(200).json({
+    return {
       status: "OK",
       manifest: this.manifest,
       versions: {
@@ -522,23 +609,31 @@ export default class RequestHandler {
         self: this.manifest.version,
       },
       service: "Obsidian Local REST API",
-      authenticated: this.requestIsAuthenticated(req),
+      authenticated,
       certificateInfo:
-        this.requestIsAuthenticated(req) && certificate
+        authenticated && certificate
           ? {
             validityDays: getCertificateValidityDays(certificate),
             regenerateRecommended: standardsIssue !== null,
             regenerateReason: standardsIssue,
           }
           : undefined,
-      apiExtensions: this.requestIsAuthenticated(req)
+      apiExtensions: authenticated
         ? [...this.apiExtensions.values()].map(({ manifest, api }) => ({
           ...manifest,
           routes: api.getRoutes(),
           mcpTools: api.getMcpTools(),
         }))
         : undefined,
-    });
+      state: authenticated
+        ? {
+          metadataCache: this.metadataCacheObserver.snapshot(),
+          ...(await this.stateRegistry.collect(
+            clampStateReadTimeout(this.settings.stateReadTimeoutMs),
+          )),
+        }
+        : undefined,
+    };
   }
 
   /** The vault path from the request, split into decoded segments.
@@ -597,6 +692,47 @@ export default class RequestHandler {
     if (error instanceof PathTraversalError || error instanceof ConfigDirAccessError) {
       throw error;
     }
+  }
+
+  /**
+   * The request's `If-Match`/`If-None-Match` headers, for a write to check
+   * against the file's current version. Returns null -- having already sent a
+   * 400 -- when either header is malformed, since guessing at a precondition a
+   * client meant to protect itself with would defeat the point of sending one.
+   */
+  private requestPreconditions(
+    req: express.Request,
+    res: express.Response,
+  ): WritePreconditions | null {
+    const preconditions: WritePreconditions = {};
+    for (const [header, key] of [
+      ["If-Match", "ifMatch"],
+      ["If-None-Match", "ifNoneMatch"],
+    ] as const) {
+      const raw = req.get(header);
+      if (raw === undefined) continue;
+      const condition = parseEntityTagCondition(raw);
+      if (condition === null) {
+        this.returnCannedResponse(res, {
+          errorCode: ErrorCode.InvalidPreconditionHeader,
+          message: `It was supplied in the '${header}' header.`,
+        });
+        return null;
+      }
+      preconditions[key] = condition;
+    }
+    return preconditions;
+  }
+
+  /** Answer 412 for a write whose precondition did not hold. */
+  private returnPreconditionFailed(
+    res: express.Response,
+    error: PreconditionFailedError,
+  ): void {
+    this.returnCannedResponse(res, {
+      errorCode: ErrorCode.PreconditionFailed,
+      message: error.message,
+    });
   }
 
   /** Whether a contained, vault-relative path is Obsidian's configuration
@@ -700,6 +836,15 @@ export default class RequestHandler {
     const content = await this.operations.readBinaryPath(filePath);
     const mimeType = mime.lookup(filePath);
 
+    // The file's version, as a strong entity tag. It is set only on the
+    // representations computed from the file's bytes alone -- the bytes
+    // themselves, a section of them, the document map -- because Express answers
+    // a matching If-None-Match with 304 on its own, and a note-JSON or HTML
+    // response also carries things that change while the bytes do not (backlinks,
+    // embeds). Those keep Express's default body-hash ETag; note JSON carries the
+    // version in its body instead.
+    const etag = formatEntityTag(versionOf(new Uint8Array(content)));
+
     // A signed link is made to be opened — in a browser tab, in an <img> — so it is
     // served inline unless the link asked for a download. API-key requests keep the
     // attachment disposition they have always had.
@@ -769,6 +914,7 @@ export default class RequestHandler {
       if (version === 1) {
         res.setHeader("Deprecation", `true; sunset-version="${MARKDOWN_PATCH_V1_SUNSET}"`);
       }
+      res.setHeader("ETag", etag);
       res.send(mapJson);
       return;
     }
@@ -908,6 +1054,7 @@ export default class RequestHandler {
           return;
         }
 
+        res.setHeader("ETag", etag);
         if (result.kind === "frontmatter") {
           res.setHeader("Content-Type", ContentTypes.json);
           res.json(result.value);
@@ -975,6 +1122,7 @@ export default class RequestHandler {
       return;
     }
 
+    res.setHeader("ETag", etag);
     if (resolvedTarget) {
       if (resolvedTarget.targetType === "frontmatter") {
         res.setHeader("Content-Type", ContentTypes.json);
@@ -1141,7 +1289,22 @@ export default class RequestHandler {
       });
       return;
     }
-    await this.operations.writeFileContent(filepath, req.body as string | Buffer);
+    const preconditions = this.requestPreconditions(req, res);
+    if (preconditions === null) return;
+    try {
+      const version = await this.operations.writeFileContent(
+        filepath,
+        req.body as string | Buffer,
+        preconditions,
+      );
+      res.setHeader("ETag", formatEntityTag(version));
+    } catch (e) {
+      if (e instanceof PreconditionFailedError) {
+        this.returnPreconditionFailed(res, e);
+        return;
+      }
+      throw e;
+    }
     this.returnCannedResponse(res, { statusCode: 204 });
     return;
   }
@@ -1235,6 +1398,12 @@ export default class RequestHandler {
       return;
     }
 
+    // If-Match/If-None-Match apply in every PATCH mode, checked against the
+    // file's bytes. A JSON instruction's own `ifMatch` field is separate, checked
+    // by the engine; when both are sent, both must hold.
+    const preconditions = this.requestPreconditions(req, res);
+    if (preconditions === null) return;
+
     // Three targeting signals exist: URL path elements, Target-Type/Target
     // headers, and the explicit instruction-body content type. They are
     // mutually exclusive — a request supplying more than one is ambiguous
@@ -1270,6 +1439,7 @@ export default class RequestHandler {
           },
           req,
           res,
+          preconditions,
         );
       }
       if (headerTargeting) {
@@ -1286,7 +1456,7 @@ export default class RequestHandler {
         }
         const parsed = this._getPatchHeaderTarget(req, res);
         if (!parsed) return;
-        return this._vaultPatchRawContent(path, parsed, req, res);
+        return this._vaultPatchRawContent(path, parsed, req, res, preconditions);
       }
       const body: unknown = req.body;
       if (typeof body !== "object" || body === null || Array.isArray(body)) {
@@ -1297,7 +1467,12 @@ export default class RequestHandler {
         });
         return;
       }
-      return this._vaultPatchMdp2(path, body as Record<string, unknown>, res);
+      return this._vaultPatchMdp2(
+        path,
+        body as Record<string, unknown>,
+        res,
+        preconditions,
+      );
     }
 
     // version === 1 with a URL-element target: URL targeting is purely a 2.0
@@ -1366,11 +1541,15 @@ export default class RequestHandler {
       const patched = await this.operations.patchFileSection(
         path, targetType, rawTarget, operation, req.body, contentType,
         { createTargetIfMissing, rejectIfContentPreexists, trimTargetWhitespace, targetDelimiter, targetScope },
+        preconditions,
       );
+      res.setHeader("ETag", formatEntityTag(versionOf(patched)));
       res.status(200).send(patched);
     } catch (e) {
       this.rethrowIfRefused(e);
-      if (e instanceof FileNotFoundError) {
+      if (e instanceof PreconditionFailedError) {
+        this.returnPreconditionFailed(res, e);
+      } else if (e instanceof FileNotFoundError) {
         this.returnCannedResponse(res, { statusCode: 404 });
       } else if (e instanceof PatchFailed) {
         this.returnCannedResponse(res, { errorCode: ErrorCode.PatchFailed, message: e.reason });
@@ -1420,6 +1599,7 @@ export default class RequestHandler {
     path: string,
     candidate: Record<string, unknown>,
     res: express.Response,
+    preconditions: WritePreconditions,
   ): Promise<void> {
     // Validate the whole instruction up front, against the same schema the
     // engine validates with, so malformed input gets a clean 400 before the
@@ -1444,7 +1624,12 @@ export default class RequestHandler {
       return;
     }
 
-    return this._respondMdp2(path, candidate as unknown as InstructionInput, res);
+    return this._respondMdp2(
+      path,
+      candidate as unknown as InstructionInput,
+      res,
+      preconditions,
+    );
   }
 
   /** Assemble a 2.0 instruction for a raw-content-mode PATCH: the target comes
@@ -1462,6 +1647,7 @@ export default class RequestHandler {
     target: { targetType: string; target: string[] | string | null },
     req: express.Request,
     res: express.Response,
+    preconditions: WritePreconditions,
   ): Promise<void> {
     // These headers only mean something to the deprecated 1.x engine
     // (delimiter-joined targets, 1.x whitespace trimming). Silently ignoring
@@ -1523,17 +1709,10 @@ export default class RequestHandler {
       within = Number(rawWithin.trim());
     }
 
-    // Standard If-Match carries a quoted ETag (RFC 9110); the engine's token
-    // is bare — accept either by stripping one pair of surrounding quotes.
-    const rawIfMatch = req.get("If-Match");
-    const ifMatch =
-      rawIfMatch !== undefined &&
-      rawIfMatch.length >= 2 &&
-      rawIfMatch.startsWith('"') &&
-      rawIfMatch.endsWith('"')
-        ? rawIfMatch.slice(1, -1)
-        : rawIfMatch;
-
+    // If-Match is not copied into the instruction's `ifMatch`: the caller has
+    // already parsed it, with If-None-Match, into `preconditions`, which the
+    // write checks against the file's bytes. That gives raw-content mode the same
+    // `*`, list, and quoted-or-bare handling as every other write.
     const candidate: Record<string, unknown> = {
       targetType: target.targetType,
       target: target.target,
@@ -1542,7 +1721,6 @@ export default class RequestHandler {
     if (within !== undefined) candidate.within = within;
     if (scope !== undefined) candidate.scope = scope;
     if (destination !== undefined) candidate.destination = destination;
-    if (ifMatch !== undefined) candidate.ifMatch = ifMatch;
     if (req.get("Create-Target-If-Missing") === "true") {
       candidate.createTargetIfMissing = true;
     }
@@ -1585,7 +1763,7 @@ export default class RequestHandler {
       }
     }
 
-    return this._vaultPatchMdp2(path, candidate, res);
+    return this._vaultPatchMdp2(path, candidate, res, preconditions);
   }
 
   /** Apply a single markdown-patch 2.0 instruction and write the standard 2.0
@@ -1597,11 +1775,13 @@ export default class RequestHandler {
     filePath: string,
     instruction: InstructionInput,
     res: express.Response,
+    preconditions: WritePreconditions,
   ): Promise<void> {
     try {
       const result = await this.operations.patchFileSectionMdp2(
         filePath,
         instruction,
+        preconditions,
       );
       if (result.warnings.length > 0) {
         // Percent-encoded, like Target/Destination on the request side: a
@@ -1616,13 +1796,14 @@ export default class RequestHandler {
         );
       }
       res.setHeader("Content-Type", ContentTypes.markdown + "; charset=utf-8");
+      res.setHeader("ETag", formatEntityTag(versionOf(result.document)));
       res.status(200).send(result.document);
     } catch (e) {
       this.rethrowIfRefused(e);
       if (e instanceof FileNotFoundError) {
         this.returnCannedResponse(res, { statusCode: 404 });
       } else if (e instanceof PreconditionFailedError) {
-        this.returnCannedResponse(res, { statusCode: 412, message: e.message });
+        this.returnPreconditionFailed(res, e);
       } else if (e instanceof TargetNotFoundError) {
         this.returnCannedResponse(res, { statusCode: 404, message: e.message });
       } else if (
@@ -1702,6 +1883,8 @@ export default class RequestHandler {
       req.get("Create-Target-If-Missing") == "true";
     const rejectIfContentPreexists =
       req.get("Reject-If-Content-Preexists") == "true";
+    const preconditions = this.requestPreconditions(req, res);
+    if (preconditions === null) return;
 
     if (version === 1) {
       res.setHeader("Deprecation", `true; sunset-version="${MARKDOWN_PATCH_V1_SUNSET}"`);
@@ -1732,11 +1915,15 @@ export default class RequestHandler {
         const patched = await this.operations.patchFileSection(
           filePath, targetType, target, operation, req.body, contentType,
           { createTargetIfMissing, rejectIfContentPreexists, trimTargetWhitespace, targetDelimiter, targetScope },
+          preconditions,
         );
+        res.setHeader("ETag", formatEntityTag(versionOf(patched)));
         res.status(200).send(patched);
       } catch (e) {
         this.rethrowIfRefused(e);
-        if (e instanceof FileNotFoundError) {
+        if (e instanceof PreconditionFailedError) {
+          this.returnPreconditionFailed(res, e);
+        } else if (e instanceof FileNotFoundError) {
           this.returnCannedResponse(res, { statusCode: 404 });
         } else if (e instanceof PatchFailed) {
           this.returnCannedResponse(res, { errorCode: ErrorCode.PatchFailed, message: (e).reason });
@@ -1830,7 +2017,7 @@ export default class RequestHandler {
             }
     ) as InstructionInput;
 
-    return this._respondMdp2(filePath, instruction, res);
+    return this._respondMdp2(filePath, instruction, res, preconditions);
   }
 
   async _vaultPost(
@@ -1850,7 +2037,22 @@ export default class RequestHandler {
       });
       return;
     }
-    await this.operations.appendFileContent(filepath, req.body);
+    const preconditions = this.requestPreconditions(req, res);
+    if (preconditions === null) return;
+    try {
+      const version = await this.operations.appendFileContent(
+        filepath,
+        req.body,
+        preconditions,
+      );
+      res.setHeader("ETag", formatEntityTag(version));
+    } catch (e) {
+      if (e instanceof PreconditionFailedError) {
+        this.returnPreconditionFailed(res, e);
+        return;
+      }
+      throw e;
+    }
     this.returnCannedResponse(res, { statusCode: 204 });
     return;
   }
@@ -1917,11 +2119,15 @@ export default class RequestHandler {
       return;
     }
     const permanent = req.query.permanent === "true";
+    const preconditions = this.requestPreconditions(req, res);
+    if (preconditions === null) return;
     try {
-      await this.operations.deleteVaultFile(path, permanent);
+      await this.operations.deleteVaultFile(path, permanent, preconditions);
     } catch (e) {
       this.rethrowIfRefused(e);
-      if (e instanceof FileNotFoundError) {
+      if (e instanceof PreconditionFailedError) {
+        this.returnPreconditionFailed(res, e);
+      } else if (e instanceof FileNotFoundError) {
         this.returnCannedResponse(res, { statusCode: 404 });
       } else {
         this.returnCannedResponse(res, { statusCode: 500 });
@@ -2014,12 +2220,22 @@ export default class RequestHandler {
       ? normalized + sourceFilename
       : normalized;
 
+    const preconditions = this.requestPreconditions(req, res);
+    if (preconditions === null) return;
+
     try {
-      const actualPath = await this.operations.moveVaultFile(path, newPath, allowOverwrite);
+      const actualPath = await this.operations.moveVaultFile(
+        path,
+        newPath,
+        allowOverwrite,
+        preconditions,
+      );
       res.set("Content-Location", encodeVaultPath(actualPath));
       this.returnCannedResponse(res, { statusCode: 204 });
     } catch (error) {
-      if (error instanceof FileNotFoundError) {
+      if (error instanceof PreconditionFailedError) {
+        this.returnPreconditionFailed(res, error);
+      } else if (error instanceof FileNotFoundError) {
         this.returnCannedResponse(res, { statusCode: 404 });
       } else if (error instanceof DestinationAlreadyExistsError) {
         this.returnCannedResponse(res, {
@@ -2110,12 +2326,22 @@ export default class RequestHandler {
       ? normalized + sourceFilename
       : normalized;
 
+    const preconditions = this.requestPreconditions(req, res);
+    if (preconditions === null) return;
+
     try {
-      const actualPath = await this.operations.copyVaultFile(path, newPath, allowOverwrite);
+      const actualPath = await this.operations.copyVaultFile(
+        path,
+        newPath,
+        allowOverwrite,
+        preconditions,
+      );
       res.set("Content-Location", encodeVaultPath(actualPath));
       this.returnCannedResponse(res, { statusCode: 204 });
     } catch (error) {
-      if (error instanceof FileNotFoundError) {
+      if (error instanceof PreconditionFailedError) {
+        this.returnPreconditionFailed(res, error);
+      } else if (error instanceof FileNotFoundError) {
         this.returnCannedResponse(res, { statusCode: 404 });
       } else if (error instanceof DestinationAlreadyExistsError) {
         this.returnCannedResponse(res, {
@@ -2166,8 +2392,29 @@ export default class RequestHandler {
     const contextLength = Number.isNaN(contextLengthRaw)
       ? 100
       : contextLengthRaw;
+
+    // Unlike contextLength, which has always fallen back to its default on bad
+    // input, the limits are strict: a typo that silently returned every match is
+    // exactly the oversized response they exist to prevent.
+    const limits: { maxResults?: number; maxMatchesPerFile?: number } = {};
+    for (const name of ["maxResults", "maxMatchesPerFile"] as const) {
+      const raw = req.query[name];
+      if (raw === undefined) continue;
+      if (typeof raw !== "string" || !/^\d+$/.test(raw) || Number(raw) < 1) {
+        return this.returnCannedResponse(res, {
+          message: `'?${name}=' must be a single positive integer.`,
+          errorCode: ErrorCode.InvalidSearch,
+        });
+      }
+      limits[name] = Number(raw);
+    }
+
     try {
-      const results = await this.operations.simpleSearch(query, contextLength);
+      const { results, totalResults } = await this.operations.simpleSearch(query, {
+        contextLength,
+        ...limits,
+      });
+      res.set("Total-Results", String(totalResults));
       res.json(results);
     } catch (e) {
       console.error("Could not prepare simple search: ", e);
@@ -2299,6 +2546,12 @@ export default class RequestHandler {
       this.returnCannedResponse(res, {
         errorCode: ErrorCode.ConfigDirAccessNotAllowed,
       });
+      return;
+    }
+    // Every conditional write maps this itself; this is the backstop for one
+    // that does not, so a failed precondition never reads as a server fault.
+    if (err instanceof PreconditionFailedError) {
+      this.returnPreconditionFailed(res, err);
       return;
     }
     this.returnCannedResponse(res, {
@@ -2437,8 +2690,47 @@ export default class RequestHandler {
     this.api.use(responseTime());
     this.api.use(cors(corsOptions));
 
+    // Failed-authentication throttle. One limiter, installed in the two places a
+    // credential is actually checked: at the top of the MCP router, and immediately ahead
+    // of the authentication middleware that guards everything else (including `GET /`
+    // and the other exempt routes, which still look at a key they are sent). It is *not*
+    // in front of the public extension router: an extension's public route never
+    // consults this server's credentials, so a header or `sig`/`exp` pair sent there is
+    // the extension's business and must not be counted or refused on its behalf. Both
+    // mounts are after `cors`, so a 429 carries the same CORS headers as any other answer
+    // and a preflight never reaches it. `skip` keeps everything but a wrong credential
+    // out of the counter entirely: a request with the right key costs one string
+    // comparison here and is never delayed.
+    this.authenticationFailureStore?.shutdown();
+    this.authenticationFailureStore = new MemoryStore();
+    const authenticationFailureLimiter = rateLimit({
+      windowMs: AuthenticationFailureWindowMs,
+      limit: AuthenticationFailureLimit,
+      store: this.authenticationFailureStore,
+      skip: (req) => !this.credentialIsRejected(req),
+      // Neither family of quota headers: they would ride along on every counted 401 and
+      // tell a guesser how many free attempts remain. `Retry-After` is the one header the
+      // contract promises, and the library only sets it alongside the quota headers, so
+      // the refusal sets it itself from the window the store reports.
+      standardHeaders: false,
+      legacyHeaders: false,
+      handler: (req, res) => {
+        const info = (req as express.Request & { rateLimit?: RateLimitInfo }).rateLimit;
+        const resetTime = info?.resetTime?.getTime() ?? Date.now() + AuthenticationFailureWindowMs;
+        res.setHeader("Retry-After", String(Math.max(1, Math.ceil((resetTime - Date.now()) / 1000))));
+        this.returnCannedResponse(res, {
+          errorCode: ErrorCode.TooManyAuthenticationFailures,
+        });
+      },
+      // The plugin never sits behind a proxy it trusts, so a forwarded-for header is
+      // just a header; the library's warning about ignoring it would only be noise in
+      // the developer console.
+      validate: { xForwardedForHeader: false },
+    });
+
     const mcpRouter = express.Router();
     mcpRouter.use(cors(corsOptions));
+    mcpRouter.use(authenticationFailureLimiter);
     mcpRouter.use((req, res, next) => {
       if (!this.requestIsAuthenticated(req)) {
         this.returnCannedResponse(res, {
@@ -2485,6 +2777,7 @@ export default class RequestHandler {
     this.api.use("/mcp", mcpRouter);
 
     this.api.use(this.publicApiExtensionRouter);
+    this.api.use(authenticationFailureLimiter);
     this.api.use(this.authenticationMiddleware.bind(this));
 
     // A body with no Content-Type matched none of the parsers below, so `req.body` kept
@@ -2595,7 +2888,7 @@ export default class RequestHandler {
     this.api.get(`/${CERT_NAME}`, this.handle((rq, rs) => this.certificateGet(rq, rs)));
     this.api.get("/openapi.yaml", this.handle((rq, rs) => this.openapiYamlGet(rq, rs)));
     this.api.get("/openapi.json", this.handle((rq, rs) => this.openapiJsonGet(rq, rs)));
-    this.api.get("/", (rq, rs) => { this.root(rq, rs); });
+    this.api.get("/", this.handle((rq, rs) => this.root(rq, rs)));
 
     this.api.use(this.apiExtensionRouter);
 

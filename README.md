@@ -17,12 +17,15 @@ The [Local REST API with MCP](https://github.com/coddingtonbear/obsidian-local-r
 - [Running it without Docker](#running-it-without-docker)
 - [API overview](#api-overview)
   * [The configuration directory is off-limits](#the-configuration-directory-is-off-limits)
+  * [Failed authentication is throttled](#failed-authentication-is-throttled)
+  * [Conditional writes](#conditional-writes)
   * [Browser clients and response headers](#browser-clients-and-response-headers)
 - [Patching notes](#patching-notes)
   * [Raw-content mode](#raw-content-mode)
 - [Targeting specific sections](#targeting-specific-sections)
 - [Searching](#searching)
 - [Event streams](#event-streams)
+- [Server state](#server-state)
 - [MCP (Model Context Protocol)](#mcp-model-context-protocol)
   * [Protocol revisions](#protocol-revisions)
   * [Available tools](#available-tools)
@@ -276,9 +279,40 @@ The check uses where a path lands on disk: a Windows 8.3 short name such as `OBS
 
 If you manage your Obsidian configuration through the API, start the server with `ENABLE_CONFIG_DIR_ACCESS=true`. It is off by default, and turning it on grants every holder of your API key that access, including to the server's own `data.json` in the default data directory.
 
+### Failed authentication is throttled
+
+A source that presents a wrong credential -- an incorrect API key, or an invalid, expired or spent signed URL -- ten times within a minute has its further wrong credentials refused with `429` (error code `42901`) and a `Retry-After` header until the minute is up. This applies to every authenticated route, including `/mcp/` and `GET /`: the root route answers `200` with `authenticated: false` to a wrong key, so it would otherwise be the cheapest place to guess from, and a wrong key sent there counts like a wrong key anywhere else.
+
+Nothing else is slowed down. A request carrying the correct key or a valid signed URL is never counted or delayed, so MCP clients and scripts that make many requests in quick bursts are unaffected, and so is a client with the right key while another process on the same machine is being refused. A request that presents no credential at all is not counted either -- it has made no guess -- and is answered `401`, or served on the routes that need no authentication, however many of them arrive. The counter is kept in memory per connecting address and is cleared by a restart. Behind a [reverse proxy](#behind-a-reverse-proxy) every client connects from the proxy's address, so they share one counter: wrong keys from one client get wrong keys from all of them refused, and the correct key still works for everyone.
+
+### Conditional writes
+
+Two clients that read the same note and then each write their edited copy back would otherwise lose the first write without a word. Every write to a file can carry a precondition instead, so it fails rather than overwriting a change it never saw:
+
+```bash
+# Read the note; the ETag response header is its current version
+curl -i -H "Authorization: Bearer $KEY" https://127.0.0.1:27124/vault/notes/todo.md
+# => ETag: "a1b2c3"
+
+# Write it back only if nobody has changed it since
+curl -X PUT -H "Authorization: Bearer $KEY" -H 'If-Match: "a1b2c3"' \
+     -H "Content-Type: text/markdown" --data-binary @todo.md \
+     https://127.0.0.1:27124/vault/notes/todo.md
+# => 204, with the new version in ETag -- or 412 if the note changed, and nothing written
+
+# Create a note only if it does not exist yet
+curl -X PUT -H "Authorization: Bearer $KEY" -H "If-None-Match: *" \
+     -H "Content-Type: text/markdown" --data-binary @new.md \
+     https://127.0.0.1:27124/vault/notes/new.md
+```
+
+`If-Match` works on every write: `PUT`, `POST`, `PATCH` and `DELETE` on `/vault/{path}`, `MOVE` and `COPY` on `/vault/{path}`, and writes aimed at a heading, block or frontmatter field. It takes the `ETag` from a `GET`, the `version` from a document map or note JSON — all three are the same token — or the `ETag` a previous write answered with. A list matches if any entry does, and `*` matches any file that exists. A failed precondition is `412` (error code `41200`), and the message names the file's current version. Writes made through the API are queued per file, so two clients holding the same version cannot both pass the check.
+
+The `ETag` sent with a note's HTML rendering or its note JSON is not this token, because those also depend on other files; read note JSON's `version` field instead. MCP's write tools take the same precondition as an `ifMatch` argument (and `vault_write`/`vault_append` an `ifNoneMatch: "*"`), `vault_read` returns the `version`, and the write tools return the new one.
+
 ### Browser clients and response headers
 
-Several endpoints answer in a response header: `Content-Location` names the file a targeted request resolved to, `Markdown-Patch-Warnings` reports what a `PATCH` had to work around, `Deprecation` warns that a format is sunsetting, and `Mcp-Session-Id` carries the session for a sessionful MCP connection.
+Several endpoints answer in a response header: `ETag` carries a file's version for [conditional writes](#conditional-writes), `Content-Location` names the file a targeted request resolved to, `Markdown-Patch-Warnings` reports what a `PATCH` had to work around, `Deprecation` warns that a format is sunsetting, and `Mcp-Session-Id` carries the session for a sessionful MCP connection.
 
 Browsers hide response headers from JavaScript unless the server opts them in, so the API sends `Access-Control-Expose-Headers: *` and all of them are readable with `response.headers.get(...)`. Safari honours the wildcard from 15.4 onward; older browsers see only the [CORS-safelisted headers](https://developer.mozilla.org/en-US/docs/Glossary/CORS-safelisted_response_header). Requests made with `credentials: "include"` are not supported: the API authenticates with a bearer token and sends `Access-Control-Allow-Origin: *`, which browsers reject for credentialed requests.
 
@@ -295,7 +329,7 @@ curl -k -X PATCH \
   https://<host>:27124/vault/path/to/note.md
 ```
 
-Heading levels inside a `content` string are relative to the target (a leading `#` becomes a direct child). Advisory warnings (e.g. a heading rebased past level 6) come back as percent-encoded JSON in the `Markdown-Patch-Warnings` response header: decode with `decodeURIComponent` before parsing. Pass `ifMatch` (the `version` from a document map) for optimistic concurrency.
+Heading levels inside a `content` string are relative to the target (a leading `#` becomes a direct child). Advisory warnings (e.g. a heading rebased past level 6) come back as percent-encoded JSON in the `Markdown-Patch-Warnings` response header: decode with `decodeURIComponent` before parsing. Pass `ifMatch` (the `version` from a document map) for optimistic concurrency, or send an `If-Match` header as with any other [conditional write](#conditional-writes).
 
 Whitespace is library-owned: your content is reduced to trimmed, canonical form (leading and trailing blank lines are meaningless), and the API itself supplies the blank line wherever inserted content faces body text, so an `append` or `prepend` always lands as its own block and never merges into an existing paragraph. Heading lines, existing blank lines, and each document's spacing style are preserved as-is.
 
@@ -381,7 +415,7 @@ Header-based targeting is deprecated. Earlier releases targeted a section with `
 
 ## Searching
 
-`POST /search/simple/?query=your+terms` returns the notes that contain every word of the query, case-insensitively, with scored context snippets.
+`POST /search/simple/?query=your+terms` returns the notes that contain every word of the query, case-insensitively, with scored context snippets. `&maxResults=` caps how many files come back (keeping the highest-scoring ones) and `&maxMatchesPerFile=` caps the matches within each. Each result's `totalMatches` and the `Total-Results` response header say how much was left out.
 
 `POST /search/` accepts a [JsonLogic](https://jsonlogic.com/) expression (content type `application/vnd.olrapi.jsonlogic+json`) and evaluates it against each note's metadata (frontmatter, tags, path, content).
 
@@ -413,6 +447,28 @@ Only these events can be streamed:
 Each event sends the path, the file's NoteJson (the same shape `/search/` evaluates), and a few event-specific fields such as `oldPath` on a rename. Note content is sent only when the filter reads `file.content`. There is no `workspace` emitter, because no Obsidian window is open to produce editor, layout, or file-open events. To react to frontmatter changes, use `metadataCache` `changed`: `vault` `modify` fires before Obsidian has re-read the file's metadata.
 
 Each message's `id` is `<epoch>-<counter>`. A new epoch, or a gap in the counter, means events were missed. Nothing is replayed. A stream URL expires after the signed-URL lifetime (or `?ttl=<seconds>`), but a stream opened before then stays open. At most 16 streams can be open at once. Anyone holding a signed stream URL sees the paths and metadata of every event its filter matches, so treat it like the notes themselves. See the [API docs](https://coddingtonbear.github.io/obsidian-local-rest-api/) for the full message format.
+
+## Server state
+
+`GET /` answers without an API key, but an authenticated request gets more: `certificateInfo` and a `state` section.
+
+`state` holds observations, by namespace, that a client reads to decide whether to proceed. The server attaches no verdict. Its one namespace is `metadataCache`:
+
+```json
+{
+  "status": "OK",
+  "authenticated": true,
+  "state": {
+    "metadataCache": {
+      "listeningSince": "2026-10-03T14:02:11.408Z",
+      "lastResolvedAt": null,
+      "lastActivityAt": null
+    }
+  }
+}
+```
+
+The server indexes the whole folder before it starts listening, so a note's `links`, `backlinks` and `unresolvedLinks` are complete from the first request. `listeningSince` is when the server started. `lastResolvedAt` and `lastActivityAt` record the last time the link graph was updated after that (`null` until a file changes), through the API, the file watcher or a rescan. The `metadataCache` [event stream](#event-streams) carries the same events as they happen. MCP clients get this document from the `obsidian://local-rest-api/status` resource.
 
 ## MCP (Model Context Protocol)
 
@@ -446,6 +502,8 @@ Clients that open with an `initialize` request are served the sessionful revisio
 | `search_query` | Search using a [JsonLogic](https://jsonlogic.com/) query against note metadata |
 | `search_simple` | Full-text search for notes containing every word of the query |
 | `tag_list` | List all tags across the vault with usage counts |
+
+`search_simple` returns at most the 20 highest-scoring files and the first 10 matches in each unless the call sets `maxResults` or `maxMatchesPerFile`. Obsidian's simple search matches each word of a query separately, so an unbounded search containing a common word can return megabytes, and an MCP result usually goes straight into the model's context. When anything was left out, a second text block beginning `[Search results limited:` says how much and how to see more. Its `contextLength` is at most 500 characters. `POST /search/simple/` takes the same two parameters but has no limit by default, and does not bound `contextLength`.
 
 ### Binary files and attachments
 
@@ -485,6 +543,7 @@ Whether a chat client renders a linked image inline is up to the client, and mos
 | URI | Description |
 |---|---|
 | `obsidian://local-rest-api/openapi.yaml` | Full OpenAPI specification for this REST API |
+| `obsidian://local-rest-api/status` | The authenticated `GET /` document: versions and the [`state` section](#server-state); never cached, so it can be polled |
 
 ## Contributing
 

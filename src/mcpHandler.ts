@@ -24,7 +24,8 @@ import { dedent } from "ts-dedent";
 
 import { VaultOperations } from "./vaultOperations";
 import type { InstructionInput, ReadTarget } from "markdown-patch-2";
-import { InstructionInputObjectSchema } from "markdown-patch-2";
+import { InstructionInputObjectSchema, versionOf } from "markdown-patch-2";
+import { parseEntityTagCondition, WritePreconditions } from "./conditionalRequests";
 import openapiYaml from "../docs/openapi.yaml";
 import { OpenApiSpec } from "./openApiSpec";
 import { toStandardSchema } from "./mcpSchema";
@@ -337,10 +338,36 @@ interface Session {
   handles: Map<string, RegistrationHandle>;
 }
 
+// search_simple's limits when the caller gives none. Unlike REST, where a script
+// decides what to do with a large response, an MCP result usually goes straight into
+// a model's context, and Obsidian's simple search matches each query word separately,
+// so a query containing a common word can return megabytes.
+export const SEARCH_SIMPLE_DEFAULT_MAX_RESULTS = 20;
+export const SEARCH_SIMPLE_DEFAULT_MAX_MATCHES_PER_FILE = 10;
+// The limits above bound how many context slices come back, not how long each one
+// is, so contextLength is bounded too.
+export const SEARCH_SIMPLE_MAX_CONTEXT_LENGTH = 500;
+
 // The path parameter reads the same on every tool that takes one, so it is spelled once
 // here rather than retyped per tool.
 const VAULT_PATH_DESCRIPTION = "File path relative to vault root";
 const SOURCE_VAULT_PATH_DESCRIPTION = "Source file path relative to vault root";
+
+/** The `ifMatch` argument shared by the whole-file write tools: REST's If-Match. */
+const IF_MATCH_FIELD = z
+  .string()
+  .optional()
+  .describe(
+    dedent`Make this call conditional on the file being unchanged: pass the version token from vault_read's or vault_get_document_map's 'version', or from the 'version' a previous write returned. If the file has changed since, or no longer exists, the call fails and nothing is written -- read the file again and redo your edit against what is there now. '*' instead means "only if the file exists".`,
+  );
+
+/** The `ifNoneMatch` argument for the tools that can create a file: REST's If-None-Match. */
+const IF_NONE_MATCH_FIELD = z
+  .literal("*")
+  .optional()
+  .describe(
+    "Pass '*' to make this call create-only: it fails, writing nothing, if the file already exists.",
+  );
 
 export class McpHandler {
   // The registry is this handler's application state: the 2026-07-28 revision has no
@@ -379,6 +406,7 @@ export class McpHandler {
   private readonly signer: UrlSigner;
   private readonly events: EventStreams | null;
   private readonly imageScaler: ImageScaler | null;
+  private readonly serverStatus: (() => Promise<Record<string, unknown>>) | null;
   private readonly openApiSpec: OpenApiSpec;
   // Handles for the tools that only exist while signed URLs are enabled, so the setting
   // can be toggled without rebuilding the handler.
@@ -393,10 +421,16 @@ export class McpHandler {
       /** Where `events_get_listener_url` registers subscriptions; without it the tool is absent. */
       events?: EventStreams;
       openApiSpec?: OpenApiSpec;
+      /**
+       * Reads the document an authenticated `GET /` would return, for the
+       * `server-status` resource; without it the resource is absent.
+       */
+      serverStatus?: () => Promise<Record<string, unknown>>;
     } = {},
   ) {
     this.signer = options.signer ?? new UrlSigner();
     this.events = options.events ?? null;
+    this.serverStatus = options.serverStatus ?? null;
     this.openApiSpec = options.openApiSpec ?? new OpenApiSpec(openapiYaml);
     this.imageScaler =
       options.imageScaler !== undefined
@@ -722,6 +756,26 @@ export class McpHandler {
         ),
       announce: () => this.sessionlessHandler.notify.toolsChanged(),
     };
+  }
+
+  /**
+   * The write preconditions an MCP call asked for, parsed exactly as REST parses
+   * its If-Match/If-None-Match headers. Undefined when it asked for none.
+   */
+  private preconditions(ifMatch?: string, ifNoneMatch?: "*"): WritePreconditions | undefined {
+    if (ifMatch === undefined && ifNoneMatch === undefined) return undefined;
+    const preconditions: WritePreconditions = {};
+    if (ifMatch !== undefined) {
+      const condition = parseEntityTagCondition(ifMatch);
+      if (condition === null) {
+        throw new Error(
+          `ifMatch must be a version token (as returned in 'version' by vault_read or vault_get_document_map), a comma-separated list of them, or '*'; got ${JSON.stringify(ifMatch)}.`,
+        );
+      }
+      preconditions.ifMatch = condition;
+    }
+    if (ifNoneMatch !== undefined) preconditions.ifNoneMatch = ifNoneMatch;
+    return preconditions;
   }
 
   /** A client-supplied vault path, refused if it resolves outside the vault root.
@@ -1053,6 +1107,31 @@ export class McpHandler {
         ],
       }),
     );
+    if (this.serverStatus !== null) {
+      const serverStatus = this.serverStatus;
+      this.addResource(
+        "server-status",
+        "obsidian://local-rest-api/status",
+        {
+          mimeType: "application/json",
+          description: dedent`The same document an authenticated GET / returns: the server's version and the state section, which carries per-namespace observations with no verdict attached. state.metadataCache reports when the server started and when its link index last changed. The server indexes the whole folder before it answers, so links, backlinks, and unresolvedLinks from vault_read are complete from the first request.`,
+        },
+        async (uri: URL) => ({
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: "application/json",
+              text: JSON.stringify(await serverStatus(), null, 2),
+            },
+          ],
+          // Read to be acted on now: a client that cached it for the method's default
+          // minute would poll a stale answer. The SDK takes a result's own fields over
+          // the per-operation hint.
+          ttlMs: 0,
+          cacheScope: "private",
+        }),
+      );
+    }
   }
 
   // The tools that hand out signed URLs. Registered only while the setting is on, so a
@@ -1188,7 +1267,7 @@ export class McpHandler {
     this.tool(
       "vault_read",
       dedent`
-        Read a vault file's content and metadata. Returns a JSON object with: content (full markdown text), path, tags (array of tag strings), frontmatter (parsed YAML front-matter as an object), stat ({ctime, mtime, size}), links (array of vault-relative paths this file links to), backlinks (array of vault-relative paths of files that link here), and unresolvedLinks (array of link text in this file that does not resolve to an existing vault file). Throws if the file does not exist.
+        Read a vault file's content and metadata. Returns a JSON object with: content (full markdown text), path, tags (array of tag strings), frontmatter (parsed YAML front-matter as an object), stat ({ctime, mtime, size}), links (array of vault-relative paths this file links to), backlinks (array of vault-relative paths of files that link here), unresolvedLinks (array of link text in this file that does not resolve to an existing vault file), and version (the file's version token -- pass it back as ifMatch to vault_write, vault_append, vault_patch, vault_delete, vault_move or vault_copy so that write fails, rather than overwriting someone else's change, if the file has changed in between). Throws if the file does not exist. The three link fields reflect Obsidian's metadata cache as it stands and may be incomplete while Obsidian is still indexing the vault after startup; the server-status resource (obsidian://local-rest-api/status) reports, under state.metadataCache, when the plugin last heard the cache resolve and when it last heard any indexing activity.
 
         When targetType and target are both provided, returns only the matched section as a plain string (markdown) or JSON value (frontmatter) instead of the full object. To save context, call vault_get_document_map first to identify headings, block IDs, or frontmatter keys, and prefer targeted reads over full reads for anything but short files.
 
@@ -1268,16 +1347,32 @@ export class McpHandler {
 
     this.tool(
       "vault_write",
-      dedent`Create or overwrite a vault file with the given content. Text only: a path whose extension names an image, audio, video, font, PDF or archive type is refused, as is content containing a NUL byte, because writing text there would corrupt the file -- upload those bytes with vault_get_upload_url, or PUT /vault/<path> over the REST API. Creates any missing parent directories automatically. Overwrites without warning if the file already exists.`,
+      dedent`Create or overwrite a vault file with the given content. Text only: a path whose extension names an image, audio, video, font, PDF or archive type is refused, as is content containing a NUL byte, because writing text there would corrupt the file -- upload those bytes with vault_get_upload_url, or PUT /vault/<path> over the REST API. Creates any missing parent directories automatically. Overwrites without warning if the file already exists, unless you pass ifMatch (overwrite only the version you read) or ifNoneMatch '*' (create only). Returns the written file's new version token.`,
       {
         path: z.string().describe(VAULT_PATH_DESCRIPTION),
         content: z.string().describe("Full file content (markdown text)"),
+        ifMatch: IF_MATCH_FIELD,
+        ifNoneMatch: IF_NONE_MATCH_FIELD,
       },
       { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-      async ({ path, content }: { path: string; content: string }) => {
+      async ({
+        path,
+        content,
+        ifMatch,
+        ifNoneMatch,
+      }: {
+        path: string;
+        content: string;
+        ifMatch?: string;
+        ifNoneMatch?: "*";
+      }) => {
         assertTextWrite(path, content);
-        await this.ops.writeFileContent(this.vaultPath(path), content);
-        return this.text({ message: "OK" });
+        const version = await this.ops.writeFileContent(
+          this.vaultPath(path),
+          content,
+          this.preconditions(ifMatch, ifNoneMatch),
+        );
+        return this.text({ message: "OK", version });
       },
     );
 
@@ -1351,16 +1446,32 @@ export class McpHandler {
 
     this.tool(
       "vault_append",
-      dedent`Append content to the end of a vault file. Creates the file if it does not already exist. Text only, on the same terms as vault_write: a path whose extension names a binary type is refused, as is content containing a NUL byte.`,
+      dedent`Append content to the end of a vault file. Creates the file if it does not already exist. Text only, on the same terms as vault_write: a path whose extension names a binary type is refused, as is content containing a NUL byte. ifMatch and ifNoneMatch make the append conditional, as for vault_write. Returns the file's new version token.`,
       {
         path: z.string().describe(VAULT_PATH_DESCRIPTION),
         content: z.string().describe("Content to append"),
+        ifMatch: IF_MATCH_FIELD,
+        ifNoneMatch: IF_NONE_MATCH_FIELD,
       },
       { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-      async ({ path, content }: { path: string; content: string }) => {
+      async ({
+        path,
+        content,
+        ifMatch,
+        ifNoneMatch,
+      }: {
+        path: string;
+        content: string;
+        ifMatch?: string;
+        ifNoneMatch?: "*";
+      }) => {
         assertTextWrite(path, content);
-        await this.ops.appendFileContent(this.vaultPath(path), content);
-        return this.text({ message: "OK" });
+        const version = await this.ops.appendFileContent(
+          this.vaultPath(path),
+          content,
+          this.preconditions(ifMatch, ifNoneMatch),
+        );
+        return this.text({ message: "OK", version });
       },
     );
 
@@ -1447,9 +1558,10 @@ export class McpHandler {
             this.vaultPath(path),
             instruction as InstructionInput,
           );
+          const version = versionOf(result.document);
           return result.warnings.length > 0
-            ? this.text({ message: "OK", warnings: result.warnings })
-            : this.text({ message: "OK" });
+            ? this.text({ message: "OK", version, warnings: result.warnings })
+            : this.text({ message: "OK", version });
         } catch (e) {
           // Surface the engine's message to the caller.
           throw e instanceof Error ? e : new Error(String(e));
@@ -1459,7 +1571,7 @@ export class McpHandler {
 
     this.tool(
       "vault_delete",
-      dedent`Delete a file from the vault. Throws if the file does not exist. By default, moves the file to trash (following the user's Obsidian "Deleted files" preference — either the ".trash" folder or the system trash) rather than deleting it permanently.`,
+      dedent`Delete a file from the vault. Throws if the file does not exist. By default, moves the file to trash (following the user's Obsidian "Deleted files" preference — either the ".trash" folder or the system trash) rather than deleting it permanently. Pass ifMatch to delete only the version you read.`,
       {
         path: z.string().describe(VAULT_PATH_DESCRIPTION),
         permanent: z
@@ -1468,10 +1580,23 @@ export class McpHandler {
           .describe(
             "If true, permanently deletes the file instead of moving it to trash (default: false).",
           ),
+        ifMatch: IF_MATCH_FIELD,
       },
       { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-      async ({ path, permanent }: { path: string; permanent?: boolean }) => {
-        await this.ops.deleteVaultFile(this.vaultPath(path), permanent ?? false);
+      async ({
+        path,
+        permanent,
+        ifMatch,
+      }: {
+        path: string;
+        permanent?: boolean;
+        ifMatch?: string;
+      }) => {
+        await this.ops.deleteVaultFile(
+          this.vaultPath(path),
+          permanent ?? false,
+          this.preconditions(ifMatch),
+        );
         return this.text({ message: "OK" });
       },
     );
@@ -1492,16 +1617,21 @@ export class McpHandler {
           .describe(
             dedent`If true, move proceeds even when a file already exists at the destination; otherwise the move throws (default: false).`,
           ),
+        ifMatch: IF_MATCH_FIELD.describe(
+          dedent`Make this move conditional on the source file being unchanged: pass the version token from vault_read's or vault_get_document_map's 'version'. If the source has changed since, the call fails and nothing is moved.`,
+        ),
       },
       { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
       async ({
         path,
         destination,
         allowOverwrite,
+        ifMatch,
       }: {
         path: string;
         destination: string;
         allowOverwrite?: boolean;
+        ifMatch?: string;
       }) => {
         const source = this.vaultPath(path, "Source path");
         const normalized = this.vaultPath(
@@ -1517,7 +1647,12 @@ export class McpHandler {
           ? normalized + sourceFilename
           : normalized;
 
-        const actualPath = await this.ops.moveVaultFile(source, resolvedDestination, allowOverwrite ?? false);
+        const actualPath = await this.ops.moveVaultFile(
+          source,
+          resolvedDestination,
+          allowOverwrite ?? false,
+          this.preconditions(ifMatch),
+        );
         return this.text({ message: "OK", oldPath: source, newPath: actualPath });
       },
     );
@@ -1538,16 +1673,21 @@ export class McpHandler {
           .describe(
             dedent`If true, copy proceeds even when a file already exists at the destination; otherwise the copy throws (default: false).`,
           ),
+        ifMatch: IF_MATCH_FIELD.describe(
+          dedent`Make this copy conditional on the source file being unchanged: pass the version token from vault_read's or vault_get_document_map's 'version'. If the source has changed since, the call fails and nothing is copied.`,
+        ),
       },
       { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
       async ({
         path,
         destination,
         allowOverwrite,
+        ifMatch,
       }: {
         path: string;
         destination: string;
         allowOverwrite?: boolean;
+        ifMatch?: string;
       }) => {
         const source = this.vaultPath(path, "Source path");
         const normalized = this.vaultPath(
@@ -1563,7 +1703,12 @@ export class McpHandler {
           ? normalized + sourceFilename
           : normalized;
 
-        const actualPath = await this.ops.copyVaultFile(source, resolvedDestination, allowOverwrite ?? false);
+        const actualPath = await this.ops.copyVaultFile(
+          source,
+          resolvedDestination,
+          allowOverwrite ?? false,
+          this.preconditions(ifMatch),
+        );
         return this.text({ message: "OK", sourcePath: source, newPath: actualPath });
       },
     );
@@ -1643,18 +1788,72 @@ export class McpHandler {
 
     this.tool(
       "search_simple",
-      dedent`Search vault files for notes that contain every word of the query, case-insensitively (the file name counts). Returns an array of {filename, score, matches} objects sorted by relevance score. Each match includes the matched text and surrounding context characters (controlled by contextLength).`,
+      dedent`Search vault files for notes that contain every word of the query, case-insensitively (the file name counts). Returns an array of {filename, score, matches, totalMatches} objects sorted by relevance score. Each match includes the matched text and surrounding context characters (controlled by contextLength). Results are limited to the ${SEARCH_SIMPLE_DEFAULT_MAX_RESULTS} highest-scoring files and the first ${SEARCH_SIMPLE_DEFAULT_MAX_MATCHES_PER_FILE} matches in each unless maxResults or maxMatchesPerFile say otherwise; each file's totalMatches gives how many matches it had in all, and a second text block says how much was left out whenever anything was.`,
       {
         query: z.string().describe("Search query string"),
         contextLength: z
           .number()
+          .int()
+          .nonnegative()
+          .max(SEARCH_SIMPLE_MAX_CONTEXT_LENGTH)
           .optional()
-          .describe("Number of characters of surrounding context to return per match (default: 100)"),
+          .describe(`Number of characters of surrounding context to return per match, at most ${SEARCH_SIMPLE_MAX_CONTEXT_LENGTH} (default: 100)`),
+        maxResults: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe(`The most files to return, keeping the highest-scoring ones (default: ${SEARCH_SIMPLE_DEFAULT_MAX_RESULTS})`),
+        maxMatchesPerFile: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe(`The most matches to return for each file, in document order (default: ${SEARCH_SIMPLE_DEFAULT_MAX_MATCHES_PER_FILE})`),
       },
       READ_ONLY_ANNOTATIONS,
-      async ({ query, contextLength }: { query: string; contextLength?: number }) => {
-        const results = await this.ops.simpleSearch(query, contextLength);
-        return this.text(results);
+      async ({
+        query,
+        contextLength,
+        maxResults = SEARCH_SIMPLE_DEFAULT_MAX_RESULTS,
+        maxMatchesPerFile = SEARCH_SIMPLE_DEFAULT_MAX_MATCHES_PER_FILE,
+      }: {
+        query: string;
+        contextLength?: number;
+        maxResults?: number;
+        maxMatchesPerFile?: number;
+      }) => {
+        const { results, totalResults } = await this.ops.simpleSearch(query, {
+          contextLength,
+          maxResults,
+          maxMatchesPerFile,
+        });
+        const result = this.text(results);
+        const omittedFiles = totalResults - results.length;
+        const trimmedFiles = results.filter((r) => r.totalMatches > r.matches.length).length;
+        if (omittedFiles === 0 && trimmedFiles === 0) return result;
+
+        const parts: string[] = [];
+        if (omittedFiles > 0) {
+          parts.push(
+            `${omittedFiles} more matching file${omittedFiles === 1 ? "" : "s"} ` +
+              `(${totalResults} in all) not shown because of maxResults=${maxResults}`,
+          );
+        }
+        if (trimmedFiles > 0) {
+          parts.push(
+            `${trimmedFiles} of the files shown had more than maxMatchesPerFile=${maxMatchesPerFile} ` +
+              `matches; compare each file's totalMatches with its matches`,
+          );
+        }
+        result.content.push({
+          type: "text" as const,
+          text:
+            `[Search results limited: ${parts.join("; ")}. Raise maxResults or ` +
+            `maxMatchesPerFile to see more, or narrow the search with more distinctive ` +
+            `terms. search_query can filter by path, tag, or frontmatter.]`,
+        });
+        return result;
       },
     );
 
