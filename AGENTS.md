@@ -149,15 +149,18 @@ A release is an annotated tag `X.Y.Z` on `main`. Pushing it makes `.github/workf
 3. Delete `node_modules` **and** `package-lock.json`, then regenerate the lockfile:
    ```
    rm -rf node_modules package-lock.json
-   npm i
+   npm i --registry=https://registry.npmjs.org/
    ```
 
-   With `node_modules` in place, npm records only this machine's optional platform packages (one `@esbuild/*` binary instead of all of them), and npm 11's `npm ci` in the image build then fails with `Missing: @esbuild/... from lock file`. Regenerating before step 2 leaves the lockfile naming the previous version. Check both before moving on:
+   With `node_modules` in place, npm records only this machine's optional platform packages (one `@esbuild/*` binary instead of all of them), and npm 11's `npm ci` in the image build then fails with `Missing: @esbuild/... from lock file`. Regenerating before step 2 leaves the lockfile naming the previous version. Without `--registry`, a machine with a local npm cache in `~/.npmrc` (a repose machine has one) writes the cache's URL into each `resolved` field, and CI cannot reach it. Check all three before moving on:
    ```
    node -e 'const p=require("./package.json"),l=require("./package-lock.json");if(p.version!==l.version||p.version!==l.packages[""].version)throw new Error(`lockfile is ${l.version}, package.json is ${p.version}`)'
+   jq -r '.packages[].resolved // empty' package-lock.json | grep -v '^https://registry.npmjs.org/' && echo "lockfile names another registry"
    rm -rf node_modules
-   npx -y npm@11 ci
+   npx -y npm@11 ci --registry=https://registry.npmjs.org/
    ```
+
+   A regenerated lockfile can also move a dependency to a newer release inside its range. Compare `git diff package-lock.json` against the previous release, and run `npm test` again before the commit.
 
 4. Stage `package.json` and `package-lock.json` and create a commit named `Release X.Y.Z`.
 
