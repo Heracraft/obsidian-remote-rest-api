@@ -9,3 +9,4 @@ A line has at most 600 characters. Put details in the commit message and
 point to it. An agent adds a claim line before it starts, and a stop line
 with what is done and what is not. Git merges this file with the union
 driver, so lines from parallel branches do not conflict.
+2026-10-31 | upstream-catchup | claude 8883effd, obsidian-remote-rest-api-upstream-catchup, upstream-catchup | claimed | Merge obsidian-local-rest-api 5.5.2 (from 5.3.1+3) and judge each new feature for the standalone server
