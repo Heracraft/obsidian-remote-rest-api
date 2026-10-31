@@ -10,6 +10,7 @@ export enum ErrorCode {
   PathTraversalNotAllowed = 40021,
   InvalidDestinationHeader = 40022,
   InvalidWithinHeader = 40023,
+  InvalidPreconditionHeader = 40024,
   MissingTargetTypeHeader = 40053,
   InvalidTargetTypeHeader = 40054,
   MissingTargetHeader = 40055,
@@ -32,7 +33,9 @@ export enum ErrorCode {
   EventSubscriptionNotFound = 40461,
   RequestMethodValidOnlyForFiles = 40510,
   DestinationAlreadyExists = 40920,
+  PreconditionFailed = 41200,
   ConflictingTargetSpecification = 42200,
+  TooManyAuthenticationFailures = 42901,
   ErrorPreparingSimpleSearch = 50010,
   FileOperationFailed = 50020,
   EventCapacityReached = 50301,
@@ -78,6 +81,12 @@ export interface LocalRestApiSettings {
   enableSignedUrls?: boolean;
   /** How long a signed URL stays valid, in seconds. See `clampSignedUrlTtl`. */
   signedUrlTtlSeconds?: number;
+
+  /**
+   * How long `GET /` waits for an extension's state before serving null for it, in
+   * milliseconds. See `clampStateReadTimeout`; absent means the default.
+   */
+  stateReadTimeoutMs?: number;
 
   /**
    * Whether the API may read or write files inside Obsidian's configuration
@@ -179,6 +188,26 @@ export interface SearchResponseItem {
   filename: string;
   score?: number;
   matches: SearchContext[];
+  /**
+   * How many matches the file had in all. Larger than `matches.length` when
+   * `maxMatchesPerFile` left some out.
+   */
+  totalMatches: number;
+}
+
+export interface SimpleSearchOptions {
+  /** Characters of context on each side of a match. Defaults to 100. */
+  contextLength?: number;
+  /** The most files to return, keeping the highest-scoring ones. Unlimited when absent. */
+  maxResults?: number;
+  /** The most matches to return for each file, in document order. Unlimited when absent. */
+  maxMatchesPerFile?: number;
+}
+
+export interface SimpleSearchResult {
+  results: SearchResponseItem[];
+  /** How many files matched in all. Larger than `results.length` when `maxResults` left some out. */
+  totalResults: number;
 }
 
 export interface SearchJsonResponseItem {
@@ -195,6 +224,11 @@ export interface FileMetadataObject {
   links: string[];
   backlinks: string[];
   unresolvedLinks: string[];
+  /**
+   * The file's version token: the same value as its `ETag` and the document
+   * map's `version`, for use in `If-Match`. Present whenever `content` is.
+   */
+  version?: string;
 }
 
 export interface DocumentMapObject {

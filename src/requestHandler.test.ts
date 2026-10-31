@@ -28,15 +28,20 @@ jest.mock("./mcpHandler", () => ({
 import type express from "express";
 
 import RequestHandler, { redactSignedUrl } from "./requestHandler";
-import type { LocalRestApiPublicApi, VaultSubresourceRequest } from "./publicApi";
+import type { LocalRestApiPublicApi, StateDefinition, VaultSubresourceRequest } from "./publicApi";
 import { ErrorCode, LocalRestApiSettings } from "./types";
-import { CERT_NAME } from "./constants";
+import {
+  AuthenticationFailureLimit,
+  AuthenticationFailureWindowMs,
+  CERT_NAME,
+} from "./constants";
 import { UrlSigner } from "./signedUrls";
 import {
   DestinationAlreadyExistsError,
   FileNotFoundError,
 } from "./vaultOperations";
 import { FrontmatterParseError } from "markdown-patch";
+import { versionOf } from "markdown-patch-2";
 import {
   App,
   TFile,
@@ -73,6 +78,7 @@ describe("requestHandler", () => {
 
   afterEach(() => {
     server.close();
+    handler.dispose();
   });
 
   function getMockSettings(): LocalRestApiSettings {
@@ -124,6 +130,193 @@ describe("requestHandler", () => {
 
       expect(result.body.status).toEqual("OK");
       expect(result.body.authenticated).toBeTruthy();
+    });
+  });
+
+  describe("state", () => {
+    const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+    function registerExtension(id: string): LocalRestApiPublicApi {
+      const extManifest = Object.assign(new PluginManifest(), { id, name: id, version: "1.0.0" });
+      // @ts-ignore: mock PluginManifest is close enough for runtime
+      return handler.registerApiExtension(extManifest);
+    }
+
+    function getRoot(): request.Test {
+      return request(server).get("/").set("Authorization", `Bearer ${API_KEY}`).expect(200);
+    }
+
+    test("is withheld from unauthenticated callers", async () => {
+      const result = await request(server).get("/").expect(200);
+      expect(result.body.state).toBeUndefined();
+    });
+
+    test("reports what the plugin has heard from the metadata cache", async () => {
+      const before = await getRoot();
+      expect(before.body.state.metadataCache).toEqual({
+        listeningSince: expect.stringMatching(ISO),
+        lastResolvedAt: null,
+        lastActivityAt: null,
+      });
+
+      app.metadataCache._emit("resolved");
+
+      const after = await getRoot();
+      const { listeningSince, lastResolvedAt, lastActivityAt } = after.body.state.metadataCache;
+      expect(listeningSince).toBe(before.body.state.metadataCache.listeningSince);
+      expect(lastResolvedAt).toMatch(ISO);
+      expect(lastActivityAt).toBe(lastResolvedAt);
+      expect(Date.parse(lastResolvedAt)).toBeGreaterThanOrEqual(Date.parse(listeningSince));
+    });
+
+    test("includes each extension's state under its plugin id", async () => {
+      registerExtension("vault-indexer").addState({
+        description: "Indexing progress.",
+        read: async () => ({ ready: false, pending: 3 }),
+      });
+      registerExtension("publisher").addState({
+        description: "Publishing status.",
+        read: async () => ({ lastPublishedAt: null }),
+      });
+
+      const result = await getRoot();
+      expect(result.body.state).toEqual({
+        metadataCache: expect.any(Object),
+        "vault-indexer": { ready: false, pending: 3 },
+        publisher: { lastPublishedAt: null },
+      });
+    });
+
+    test("reads the extension's state afresh on every request", async () => {
+      let pending = 3;
+      registerExtension("vault-indexer").addState({
+        description: "Indexing progress.",
+        read: async () => ({ pending }),
+      });
+      expect((await getRoot()).body.state["vault-indexer"]).toEqual({ pending: 3 });
+      pending = 0;
+      expect((await getRoot()).body.state["vault-indexer"]).toEqual({ pending: 0 });
+    });
+
+    test("serves null for an extension whose read fails, leaving the rest intact", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      registerExtension("broken").addState({
+        description: "Never works.",
+        read: async () => {
+          throw new Error("boom");
+        },
+      });
+      registerExtension("fine").addState({ description: "Works.", read: async () => ({ ok: true }) });
+
+      const result = await getRoot();
+      expect(result.body.state.broken).toBeNull();
+      expect(result.body.state.fine).toEqual({ ok: true });
+      expect(result.body.state.metadataCache).toBeDefined();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("broken"), expect.anything());
+
+      // A client polling GET / does not get a warning per poll for the same broken extension.
+      await getRoot();
+      await getRoot();
+      expect(warn).toHaveBeenCalledTimes(1);
+      warn.mockRestore();
+    });
+
+    test("waits no longer than the configured budget for an extension", async () => {
+      jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      settings.stateReadTimeoutMs = 20;
+      registerExtension("slow").addState({
+        description: "Takes its time.",
+        read: () => new Promise((resolve) => setTimeout(() => resolve({ late: true }), 200)),
+      });
+
+      const started = Date.now();
+      const result = await getRoot();
+      expect(Date.now() - started).toBeLessThan(150);
+      expect(result.body.state.slow).toBeNull();
+    });
+
+    test("unregister removes the extension's state", async () => {
+      const api = registerExtension("gone");
+      api.addState({ description: "Here for now.", read: async () => ({ here: true }) });
+      expect((await getRoot()).body.state.gone).toEqual({ here: true });
+
+      api.unregister();
+      expect((await getRoot()).body.state.gone).toBeUndefined();
+      expect(() => api.addState({ description: "Too late.", read: async () => ({}) })).toThrow(
+        /unregistered/,
+      );
+    });
+
+    test("an extension may register its state only once", () => {
+      const api = registerExtension("twice");
+      api.addState({ description: "First.", read: async () => ({}) });
+      expect(() => api.addState({ description: "Second.", read: async () => ({}) })).toThrow(
+        /already/,
+      );
+    });
+
+    test("a definition without a callable read is refused when registered, not on each request", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      warn.mockClear();
+      const api = registerExtension("plain-js");
+      expect(() =>
+        api.addState({ description: "Forgot to make read a function.", read: { ready: true } } as unknown as StateDefinition),
+      ).toThrow(/read/);
+      expect(() =>
+        api.addState({ description: "Schema is not an object.", schema: "object", read: async () => ({}) } as unknown as StateDefinition),
+      ).toThrow(/schema/);
+
+      // Neither attempt left anything behind: no provider to fail, no spec entry.
+      const result = await getRoot();
+      expect(result.body.state["plain-js"]).toBeUndefined();
+      expect(warn).not.toHaveBeenCalled();
+      const spec = await request(server).get("/openapi.json").expect(200);
+      const documented = spec.body.paths["/"].get.responses["200"].content["application/json"].schema.properties.state;
+      expect(documented.properties["plain-js"]).toBeUndefined();
+      warn.mockRestore();
+    });
+
+    test("an extension cannot take a namespace the host reserves", () => {
+      expect(() =>
+        registerExtension("metadataCache").addState({ description: "Impostor.", read: async () => ({}) }),
+      ).toThrow(/reserved/);
+    });
+
+    test("documents the extension's state in the published OpenAPI spec", async () => {
+      const api = registerExtension("vault-indexer");
+      api.addState({
+        description: "Indexing progress.",
+        schema: {
+          type: "object",
+          required: ["ready"],
+          properties: { ready: { type: "boolean" }, pending: { type: "integer" } },
+        },
+        read: async () => ({ ready: true, pending: 0 }),
+      });
+
+      const stateSchema = async () => {
+        const spec = await request(server).get("/openapi.json").expect(200);
+        return spec.body.paths["/"].get.responses["200"].content["application/json"].schema
+          .properties.state;
+      };
+
+      const documented = await stateSchema();
+      expect(documented.properties["vault-indexer"]).toEqual({
+        description: "Indexing progress.",
+        "x-obsidian-extension": "vault-indexer",
+        anyOf: [
+          {
+            type: "object",
+            required: ["ready"],
+            properties: { ready: { type: "boolean" }, pending: { type: "integer" } },
+          },
+          { type: "null", description: expect.stringMatching(/could not be read/) },
+        ],
+      });
+      expect(documented.properties.metadataCache).toBeDefined();
+
+      api.unregister();
+      expect((await stateSchema()).properties["vault-indexer"]).toBeUndefined();
     });
   });
 
@@ -1461,6 +1654,7 @@ describe("requestHandler", () => {
         oldPath,
         newPath,
         false,
+        {},
       );
     });
 
@@ -1523,6 +1717,7 @@ describe("requestHandler", () => {
         "folder/file.md",
         "new-folder/file.md",
         false,
+        {},
       );
     });
 
@@ -1540,6 +1735,7 @@ describe("requestHandler", () => {
         "folder/file.md",
         "another-folder/existing-file.md",
         true,
+        {},
       );
     });
 
@@ -1587,6 +1783,7 @@ describe("requestHandler", () => {
         "folder/file.md",
         "archive/notes..md",
         false,
+        {},
       );
     });
 
@@ -1604,6 +1801,7 @@ describe("requestHandler", () => {
         "folder/file.md",
         "file.md",
         false,
+        {},
       );
     });
 
@@ -1650,6 +1848,7 @@ describe("requestHandler", () => {
         sourcePath,
         newPath,
         false,
+        {},
       );
     });
 
@@ -1702,6 +1901,7 @@ describe("requestHandler", () => {
         "folder/file.md",
         "new-folder/file.md",
         false,
+        {},
       );
     });
 
@@ -1719,6 +1919,7 @@ describe("requestHandler", () => {
         "folder/file.md",
         "another-folder/existing-file.md",
         true,
+        {},
       );
     });
 
@@ -4074,6 +4275,7 @@ describe("requestHandler", () => {
       expect(result.body).toHaveLength(1);
       expect(result.body[0].filename).toBe("Test Test Test.md");
       expect(result.body[0].matches).toHaveLength(3);
+      expect(result.body[0].totalMatches).toBe(3);
 
       // All matches should be in filename
       expect(result.body[0].matches[0].match.source).toBe("filename");
@@ -4251,6 +4453,8 @@ describe("requestHandler", () => {
       expect(result.body).toHaveLength(1);
       // Only 2 valid matches should be returned (boundary-spanning filtered out)
       expect(result.body[0].matches).toHaveLength(2);
+      // ...and the one that was filtered out is not counted as left out either.
+      expect(result.body[0].totalMatches).toBe(2);
 
       // First match: filename
       expect(result.body[0].matches[0].match.source).toBe("filename");
@@ -4261,6 +4465,77 @@ describe("requestHandler", () => {
       expect(result.body[0].matches[1].match.source).toBe("content");
       expect(result.body[0].matches[1].match.start).toBe(4);  // 12 - 8
       expect(result.body[0].matches[1].match.end).toBe(10);   // 18 - 8
+    });
+
+    describe("limits", () => {
+      // Three files scoring 1, 3, and 2: each basename repeats "plan", and the
+      // shared content adds two more matches to every file.
+      beforeEach(() => {
+        app.vault._markdownFiles = ["plan", "plan plan plan", "plan plan"].map((basename) => {
+          const file = new TFile();
+          file.basename = basename;
+          file.path = `${basename}.md`;
+          return file;
+        });
+        app.vault._cachedRead = "plan b, plan c";
+      });
+
+      test("returns everything when no limit is given, with the file count in Total-Results", async () => {
+        const result = await request(server)
+          .post("/search/simple/?query=plan")
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .expect(200);
+
+        expect(result.headers["total-results"]).toBe("3");
+        expect(result.body).toHaveLength(3);
+        expect(result.body[0].matches).toHaveLength(5);
+        expect(result.body[0].totalMatches).toBe(5);
+      });
+
+      test("maxResults keeps the highest-scoring files", async () => {
+        const result = await request(server)
+          .post("/search/simple/?query=plan&maxResults=2")
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .expect(200);
+
+        expect(result.headers["total-results"]).toBe("3");
+        expect(result.body.map((r: { filename: string }) => r.filename)).toEqual([
+          "plan plan plan.md",
+          "plan plan.md",
+        ]);
+      });
+
+      test("maxMatchesPerFile keeps the first matches and reports the total", async () => {
+        const result = await request(server)
+          .post("/search/simple/?query=plan&maxMatchesPerFile=2")
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .expect(200);
+
+        expect(result.body).toHaveLength(3);
+        expect(result.body[0].matches).toHaveLength(2);
+        expect(result.body[0].totalMatches).toBe(5);
+        expect(result.body[2].matches).toHaveLength(2);
+        expect(result.body[2].totalMatches).toBe(3);
+      });
+
+      test.each([
+        ["maxResults=0"],
+        ["maxResults=-1"],
+        ["maxResults=1.5"],
+        ["maxResults=2x"],
+        ["maxResults="],
+        ["maxResults=1&maxResults=2"],
+        ["maxMatchesPerFile=0"],
+        ["maxMatchesPerFile=abc"],
+      ])("rejects %s", async (params) => {
+        const result = await request(server)
+          .post(`/search/simple/?query=plan&${params}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .expect(400);
+
+        expect(result.body.errorCode).toBe(40090);
+        expect(result.body.message).toMatch(/must be a single positive integer/);
+      });
     });
 
     test("unauthorized", async () => {
@@ -4785,10 +5060,10 @@ describe("requestHandler", () => {
       expect(mockCleanup).toHaveBeenCalledTimes(1);
     });
 
-    test("reports API version 3", () => {
+    test("reports API version 4", () => {
       const extManifest = Object.assign(new PluginManifest(), { id: "test-plugin-version" });
       // @ts-ignore: mock PluginManifest is close enough for runtime
-      expect(handler.registerApiExtension(extManifest).apiVersion).toBe(3);
+      expect(handler.registerApiExtension(extManifest).apiVersion).toBe(4);
     });
 
     test("the object form of addMcpTool registers a tool definition", () => {
@@ -5318,6 +5593,569 @@ describe("requestHandler", () => {
         .set("Authorization", `Bearer ${API_KEY}`);
       expect(res.status).toBe(200);
       expect(res.headers["content-location"]).toBeUndefined();
+    });
+  });
+
+  describe("conditional requests (ETag, If-Match, If-None-Match)", () => {
+    const NOTE = "somefile.md";
+    const ORIGINAL = "# Heading\n\nbody\n";
+    const ORIGINAL_VERSION = versionOf(ORIGINAL);
+    const STALE = '"000000"';
+
+    /** Put `text` everywhere the handlers and VaultOperations read a note from. */
+    function setNote(text: string | null): void {
+      app.vault._read = text ?? "";
+      app.vault._cachedRead = text ?? "";
+      app.vault.adapter._read = text ?? "";
+      app.vault.adapter._exists = text !== null;
+      app.vault.adapter._readBinary = Buffer.from(text ?? "", "utf8");
+      app.vault._getAbstractFileByPath = text === null ? null : new TFile();
+      // Only the note itself is a file; without this the mock stats every path
+      // as one, and `somefile.md/heading/Heading` would be a whole-file write.
+      app.vault.adapter._statForPath = NOTE;
+    }
+
+    beforeEach(() => setNote(ORIGINAL));
+
+    describe("reads carry the file's version as a strong ETag", () => {
+      test("a whole-file GET", async () => {
+        const res = await request(server)
+          .get(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .expect(200);
+        expect(res.headers.etag).toBe(`"${ORIGINAL_VERSION}"`);
+      });
+
+      test("a matching If-None-Match on a GET answers 304", async () => {
+        await request(server)
+          .get(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("If-None-Match", `"${ORIGINAL_VERSION}"`)
+          .expect(304);
+      });
+
+      test("the document map's ETag is its version", async () => {
+        const res = await request(server)
+          .get(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Accept", "application/vnd.olrapi.document-map+json")
+          .expect(200);
+        expect(JSON.parse(res.text).version).toBe(ORIGINAL_VERSION);
+        expect(res.headers.etag).toBe(`"${ORIGINAL_VERSION}"`);
+      });
+
+      test("a section read carries the whole file's version", async () => {
+        const res = await request(server)
+          .get(`/vault/${NOTE}/heading/Heading`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .expect(200);
+        expect(res.headers.etag).toBe(`"${ORIGINAL_VERSION}"`);
+      });
+
+      test("note JSON carries the version in its body, not as a strong ETag", async () => {
+        const res = await request(server)
+          .get(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Accept", "application/vnd.olrapi.note+json")
+          .expect(200);
+        expect(JSON.parse(res.text).version).toBe(ORIGINAL_VERSION);
+        expect(res.headers.etag).not.toBe(`"${ORIGINAL_VERSION}"`);
+      });
+    });
+
+    describe("PUT", () => {
+      test("with no precondition still answers with the new version", async () => {
+        const res = await request(server)
+          .put(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .send("replaced\n")
+          .expect(204);
+        expect(res.headers.etag).toBe(`"${versionOf("replaced\n")}"`);
+      });
+
+      test.each([
+        [`"${ORIGINAL_VERSION}"`],
+        [ORIGINAL_VERSION],
+        [`"zzz", "${ORIGINAL_VERSION}"`],
+        ["*"],
+      ])("If-Match %s matches and writes", async (header) => {
+        await request(server)
+          .put(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .set("If-Match", header)
+          .send("replaced\n")
+          .expect(204);
+        expect(app.vault._modify).toEqual([NOTE, "replaced\n"]);
+      });
+
+      test("a stale If-Match answers 412 and writes nothing", async () => {
+        const res = await request(server)
+          .put(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .set("If-Match", STALE)
+          .send("replaced\n")
+          .expect(412);
+        expect(res.body.errorCode).toBe(ErrorCode.PreconditionFailed);
+        expect(res.body.message).toContain(ORIGINAL_VERSION);
+        expect(app.vault._modify).toBeUndefined();
+      });
+
+      test("a weak If-Match never matches", async () => {
+        await request(server)
+          .put(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .set("If-Match", `W/"${ORIGINAL_VERSION}"`)
+          .send("replaced\n")
+          .expect(412);
+      });
+
+      test("If-Match on a missing file answers 412 rather than creating it", async () => {
+        setNote(null);
+        await request(server)
+          .put(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .set("If-Match", `"${ORIGINAL_VERSION}"`)
+          .send("new\n")
+          .expect(412);
+        expect(app.vault._create).toBeUndefined();
+      });
+
+      test("If-None-Match: * creates a missing file", async () => {
+        setNote(null);
+        await request(server)
+          .put(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .set("If-None-Match", "*")
+          .send("new\n")
+          .expect(204);
+        expect(app.vault._create).toEqual([NOTE, "new\n"]);
+      });
+
+      test("If-None-Match: * refuses to overwrite an existing file", async () => {
+        await request(server)
+          .put(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .set("If-None-Match", "*")
+          .send("new\n")
+          .expect(412);
+        expect(app.vault._modify).toBeUndefined();
+      });
+
+      test.each([["If-Match"], ["If-None-Match"]])(
+        "a malformed %s answers 400 and writes nothing",
+        async (header) => {
+          const res = await request(server)
+            .put(`/vault/${NOTE}`)
+            .set("Authorization", `Bearer ${API_KEY}`)
+            .set("Content-Type", "text/markdown")
+            .set(header, 'W/unquoted')
+            .send("new\n")
+            .expect(400);
+          expect(res.body.errorCode).toBe(ErrorCode.InvalidPreconditionHeader);
+          expect(res.body.message).toContain(header);
+          expect(app.vault._modify).toBeUndefined();
+        },
+      );
+
+      test("a binary PUT checks against the hash of the bytes", async () => {
+        const bytes = Buffer.from([0, 159, 146, 150]);
+        app.vault.adapter._readBinary = bytes;
+        app.vault.adapter._statForPath = "image.png";
+        const res = await request(server)
+          .put("/vault/image.png")
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "image/png")
+          .set("If-Match", `"${versionOf(bytes)}"`)
+          .send(Buffer.from([1, 2, 3]))
+          .expect(204);
+        expect(res.headers.etag).toBe(`"${versionOf(Buffer.from([1, 2, 3]))}"`);
+      });
+
+      test("a path-targeted PUT honors If-Match", async () => {
+        await request(server)
+          .put(`/vault/${NOTE}/heading/Heading`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .set("If-Match", STALE)
+          .send("new body\n")
+          .expect(412);
+        expect(app.vault._modify).toBeUndefined();
+
+        const res = await request(server)
+          .put(`/vault/${NOTE}/heading/Heading`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .set("If-Match", `"${ORIGINAL_VERSION}"`)
+          .send("new body\n")
+          .expect(200);
+        // Answered by the patch engine with the whole patched document.
+        expect(res.text).toBe("# Heading\n\nnew body\n");
+        expect(res.headers.etag).toBe(`"${versionOf(res.text)}"`);
+      });
+    });
+
+    describe("POST", () => {
+      test("a matching If-Match appends and answers with the new version", async () => {
+        const res = await request(server)
+          .post(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .set("If-Match", `"${ORIGINAL_VERSION}"`)
+          .send("more\n")
+          .expect(204);
+        expect(res.headers.etag).toBe(`"${versionOf(ORIGINAL + "more\n")}"`);
+      });
+
+      test("a stale If-Match answers 412 and appends nothing", async () => {
+        await request(server)
+          .post(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "text/markdown")
+          .set("If-Match", STALE)
+          .send("more\n")
+          .expect(412);
+        expect(app.vault._modify).toBeUndefined();
+      });
+    });
+
+    describe("DELETE", () => {
+      test("a stale If-Match answers 412 and keeps the file", async () => {
+        await request(server)
+          .delete(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("If-Match", STALE)
+          .expect(412);
+        expect(app.fileManager._trashFile).toBeUndefined();
+      });
+
+      test("a matching If-Match deletes", async () => {
+        await request(server)
+          .delete(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("If-Match", `"${ORIGINAL_VERSION}"`)
+          .expect(204);
+        expect(app.fileManager._trashFile).toBeDefined();
+      });
+    });
+
+    describe.each([["MOVE"], ["COPY"]])("%s", (method) => {
+      test("a stale If-Match answers 412", async () => {
+        app.vault.adapter.exists = async (p: string) => p === NOTE;
+        const agent = request(server);
+        const pending = method === "MOVE" ? agent.move(`/vault/${NOTE}`) : agent.copy(`/vault/${NOTE}`);
+        await pending
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Destination", "elsewhere.md")
+          .set("If-Match", STALE)
+          .expect(412);
+      });
+    });
+
+    describe("PATCH", () => {
+      const instruction = {
+        targetType: "heading",
+        target: ["Heading"],
+        operation: "append",
+        content: "appended\n",
+      };
+
+      test("a stale If-Match header fails a JSON-instruction patch", async () => {
+        const res = await request(server)
+          .patch(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "application/json")
+          .set("If-Match", STALE)
+          .send(instruction)
+          .expect(412);
+        expect(res.body.errorCode).toBe(ErrorCode.PreconditionFailed);
+        expect(app.vault._modify).toBeUndefined();
+      });
+
+      test("a matching If-Match header succeeds and answers with the new version", async () => {
+        const res = await request(server)
+          .patch(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "application/json")
+          .set("If-Match", `"${ORIGINAL_VERSION}"`)
+          .send(instruction)
+          .expect(200);
+        expect(res.headers.etag).toBe(`"${versionOf(res.text)}"`);
+      });
+
+      test("the instruction's own ifMatch still applies alongside the header", async () => {
+        await request(server)
+          .patch(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Content-Type", "application/json")
+          .set("If-Match", `"${ORIGINAL_VERSION}"`)
+          .send({ ...instruction, ifMatch: "000000" })
+          .expect(412);
+      });
+
+      test("raw-content mode accepts If-Match: *", async () => {
+        const res = await request(server)
+          .patch(`/vault/${NOTE}/heading/Heading`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Operation", "append")
+          .set("If-Match", "*")
+          .set("Content-Type", "text/markdown")
+          .send("appended\n")
+          .expect(200);
+        expect(res.text).toContain("appended");
+      });
+
+      test("the deprecated 1.x format honors If-Match", async () => {
+        await request(server)
+          .patch(`/vault/${NOTE}`)
+          .set("Authorization", `Bearer ${API_KEY}`)
+          .set("Markdown-Patch-Version", "1")
+          .set("Operation", "append")
+          .set("Target-Type", "heading")
+          .set("Target", "Heading")
+          .set("Content-Type", "text/markdown")
+          .set("If-Match", STALE)
+          .send("appended\n")
+          .expect(412);
+        expect(app.vault._modify).toBeUndefined();
+      });
+    });
+  });
+
+  describe("authentication failure throttle", () => {
+    const WRONG = "Bearer not-the-key";
+    const PATH = "attachments/pixel.png";
+    const BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]);
+    let clock: number;
+
+    beforeEach(() => {
+      clock = Date.now();
+      settings.enableSignedUrls = true;
+      handler.dispose();
+      // @ts-ignore: the mock App is close enough.
+      handler = new RequestHandler(app, manifest, settings, new UrlSigner(Buffer.from("secret"), () => clock));
+      handler.setupRouter();
+      server.close();
+      server = http.createServer(handler.api);
+      app.vault.adapter._readBinary = BYTES.buffer.slice(BYTES.byteOffset, BYTES.byteOffset + BYTES.byteLength);
+    });
+
+    function signedPath(method: "GET" | "PUT", path: string, tamper = false): string {
+      const { sig, exp, nonce } = handler.urlSigner.sign(method, path, 300);
+      const params = new URLSearchParams({ sig: tamper ? sig.replace(/^./, (c) => (c === "0" ? "1" : "0")) : sig, exp: String(exp), n: nonce });
+      return `/vault/${path}?${params}`;
+    }
+
+    // Spend the whole allowance on wrong keys; every one of them is still a plain 401.
+    async function exhaust(path = "/vault/"): Promise<void> {
+      for (let i = 0; i < AuthenticationFailureLimit; i++) {
+        await request(server).get(path).set("Authorization", WRONG).expect(401);
+      }
+    }
+
+    test("a wrong API key is refused with 429 once the failure limit is reached", async () => {
+      await exhaust();
+      const result = await request(server).get("/vault/").set("Authorization", WRONG).expect(429);
+      expect(result.body.errorCode).toBe(ErrorCode.TooManyAuthenticationFailures);
+      expect(result.body.message).toMatch(/Too many failed authentication attempts/);
+      expect(Number(result.header["retry-after"])).toBeGreaterThan(0);
+      expect(Number(result.header["retry-after"])).toBeLessThanOrEqual(AuthenticationFailureWindowMs / 1000);
+    });
+
+    test("the correct API key is served while wrong ones are being refused", async () => {
+      await exhaust();
+      await request(server).get("/vault/").set("Authorization", WRONG).expect(429);
+      await request(server).get("/vault/").set("Authorization", `Bearer ${API_KEY}`).expect(200);
+      const root = await request(server).get("/").set("Authorization", `Bearer ${API_KEY}`).expect(200);
+      expect(root.body.authenticated).toBe(true);
+      // Nor does a correct key make the next wrong one any more welcome.
+      await request(server).get("/vault/").set("Authorization", WRONG).expect(429);
+    });
+
+    test("requests that present no credential are neither counted nor refused", async () => {
+      for (let i = 0; i < AuthenticationFailureLimit + 1; i++) {
+        await request(server).get("/vault/").expect(401);
+      }
+      // None of those counted: the allowance for wrong keys is still whole.
+      await exhaust();
+      await request(server).get("/vault/").set("Authorization", WRONG).expect(429);
+      // And a locked-out source can still make credential-less requests.
+      await request(server).get("/vault/").expect(401);
+      const root = await request(server).get("/").expect(200);
+      expect(root.body.authenticated).toBe(false);
+      await request(server).get("/openapi.yaml").expect(200);
+    });
+
+    test("GET / counts a wrong key but not a missing one", async () => {
+      // The root route answers 200 either way, so it is the most convenient oracle an
+      // attacker could ask; a wrong key there is as much a failed attempt as anywhere.
+      for (let i = 0; i < AuthenticationFailureLimit; i++) {
+        const result = await request(server).get("/").set("Authorization", WRONG).expect(200);
+        expect(result.body.authenticated).toBe(false);
+      }
+      await request(server).get("/").set("Authorization", WRONG).expect(429);
+      const root = await request(server).get("/").expect(200);
+      expect(root.body.authenticated).toBe(false);
+    });
+
+    test("the MCP endpoint is covered by the same throttle", async () => {
+      for (let i = 0; i < AuthenticationFailureLimit; i++) {
+        await request(server).post("/mcp/").set("Authorization", WRONG).expect(401);
+      }
+      const result = await request(server).post("/mcp/").set("Authorization", WRONG).expect(429);
+      expect(result.body.errorCode).toBe(ErrorCode.TooManyAuthenticationFailures);
+      await request(server).post("/mcp/").set("Authorization", `Bearer ${API_KEY}`).expect(200);
+    });
+
+    test("a valid signed URL is served while wrong keys are being refused", async () => {
+      await exhaust();
+      await request(server).get(signedPath("GET", PATH)).expect(200);
+    });
+
+    test("a bad signature is a failed attempt", async () => {
+      for (let i = 0; i < AuthenticationFailureLimit; i++) {
+        await request(server).get(signedPath("GET", PATH, true)).expect(401);
+      }
+      const result = await request(server).get(signedPath("GET", PATH, true)).expect(429);
+      expect(result.body.errorCode).toBe(ErrorCode.TooManyAuthenticationFailures);
+      // A good signature from the same source still works.
+      await request(server).get(signedPath("GET", PATH)).expect(200);
+    });
+
+    test("wrong keys are answered 401 again once the window has passed", async () => {
+      // The store keeps time by Date.now, so the clock is faked for this one test.
+      // Only timers and Date are faked: the request still has to travel over a real
+      // socket, which needs nextTick, setImmediate and microtasks left alone.
+      jest.useFakeTimers({
+        now: Date.now(),
+        doNotFake: ["nextTick", "setImmediate", "queueMicrotask", "hrtime", "performance"],
+      });
+      try {
+        await exhaust();
+        await request(server).get("/vault/").set("Authorization", WRONG).expect(429);
+        jest.advanceTimersByTime(AuthenticationFailureWindowMs);
+        await request(server).get("/vault/").set("Authorization", WRONG).expect(401);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    test("the configured header name is the one that counts", async () => {
+      settings.authorizationHeaderName = "X-Obsidian-Key";
+      // A stray standard Authorization header is not a credential for this server.
+      for (let i = 0; i < AuthenticationFailureLimit + 1; i++) {
+        await request(server).get("/vault/").set("Authorization", WRONG).expect(401);
+      }
+      for (let i = 0; i < AuthenticationFailureLimit; i++) {
+        await request(server).get("/vault/").set("X-Obsidian-Key", WRONG).expect(401);
+      }
+      await request(server).get("/vault/").set("X-Obsidian-Key", WRONG).expect(429);
+      await request(server).get("/vault/").set("X-Obsidian-Key", `Bearer ${API_KEY}`).expect(200);
+    });
+
+    test("an expired signed URL is a failed attempt", async () => {
+      const path = signedPath("GET", PATH);
+      clock += 301_000;
+      for (let i = 0; i < AuthenticationFailureLimit; i++) {
+        await request(server).get(path).expect(401);
+      }
+      const result = await request(server).get(path).expect(429);
+      expect(result.body.errorCode).toBe(ErrorCode.TooManyAuthenticationFailures);
+    });
+
+    test("a spent signed PUT link is a failed attempt", async () => {
+      const path = signedPath("PUT", PATH);
+      // The request that spends the link is not a failure and is not counted.
+      await request(server).put(path).set("Content-Type", "image/png").send(BYTES).expect(204);
+      for (let i = 0; i < AuthenticationFailureLimit; i++) {
+        const replay = await request(server).put(path).set("Content-Type", "image/png").send(BYTES).expect(401);
+        expect(replay.body.message).toMatch(/already been used/);
+      }
+      const result = await request(server).put(path).set("Content-Type", "image/png").send(BYTES).expect(429);
+      expect(result.body.errorCode).toBe(ErrorCode.TooManyAuthenticationFailures);
+    });
+
+    test("a signed request while signed URLs are disabled is a failed attempt", async () => {
+      const path = signedPath("GET", PATH);
+      settings.enableSignedUrls = false;
+      for (let i = 0; i < AuthenticationFailureLimit; i++) {
+        await request(server).get(path).expect(401);
+      }
+      await request(server).get(path).expect(429);
+    });
+
+    test("a valid link that loses the claim race is not counted", async () => {
+      // Several concurrent PUTs with one link all verify; only one claims it. The rest
+      // are answered 401 for a link that was good when they asked, which is not a guess.
+      const claim = jest.spyOn(handler.urlSigner, "claim").mockReturnValue(false);
+      try {
+        for (let i = 0; i < AuthenticationFailureLimit + 1; i++) {
+          const lost = await request(server)
+            .put(signedPath("PUT", PATH))
+            .set("Content-Type", "image/png")
+            .send(BYTES)
+            .expect(401);
+          expect(lost.body.message).toMatch(/already been used/);
+        }
+      } finally {
+        claim.mockRestore();
+      }
+      // None of those counted: the allowance for wrong credentials is still whole.
+      await exhaust();
+      await request(server).get("/vault/").set("Authorization", WRONG).expect(429);
+    });
+
+    test("a public extension route is not behind the throttle", async () => {
+      const extManifest = Object.assign(new PluginManifest(), { id: "public-ext" });
+      // @ts-ignore: mock PluginManifest is close enough for runtime
+      const api = handler.registerApiExtension(extManifest);
+      api.addPublicRoute("/public-ext/ping").get((_req, res) => {
+        res.json({ ok: true });
+      });
+      // An extension's public route never consults this server's credentials, so a header
+      // or `sig`/`exp` pair meant for the extension is not a guess against the API key.
+      for (let i = 0; i < AuthenticationFailureLimit + 1; i++) {
+        await request(server).get("/public-ext/ping").set("Authorization", WRONG).expect(200, { ok: true });
+        await request(server).get("/public-ext/ping?sig=abc&exp=1").expect(200, { ok: true });
+      }
+      // None of those counted, and a locked-out source is still served there.
+      await exhaust();
+      await request(server).get("/vault/").set("Authorization", WRONG).expect(429);
+      await request(server).get("/public-ext/ping").set("Authorization", WRONG).expect(200, { ok: true });
+      await request(server).get("/public-ext/ping?sig=abc&exp=1").expect(200, { ok: true });
+    });
+
+    test("only Retry-After is added to the response headers", async () => {
+      // The quota headers the library can add would tell a guesser how many free
+      // attempts remain, and are not part of the documented contract.
+      const refusedEarly = await request(server).get("/vault/").set("Authorization", WRONG).expect(401);
+      expect(refusedEarly.header["ratelimit"]).toBeUndefined();
+      expect(refusedEarly.header["ratelimit-policy"]).toBeUndefined();
+      expect(refusedEarly.header["retry-after"]).toBeUndefined();
+      for (let i = 1; i < AuthenticationFailureLimit; i++) {
+        await request(server).get("/vault/").set("Authorization", WRONG).expect(401);
+      }
+      const result = await request(server).get("/vault/").set("Authorization", WRONG).expect(429);
+      expect(result.header["ratelimit"]).toBeUndefined();
+      expect(result.header["ratelimit-policy"]).toBeUndefined();
+      expect(Number(result.header["retry-after"])).toBeGreaterThan(0);
+    });
+
+    test("dispose releases every background resource the handler owns", () => {
+      const operations = jest.spyOn(handler.operations, "dispose");
+      const events = jest.spyOn(handler.events, "dispose");
+      const observer = jest.spyOn(handler.metadataCacheObserver, "dispose");
+      handler.dispose();
+      expect(handler.mcpHandler.close).toHaveBeenCalledTimes(1);
+      expect(operations).toHaveBeenCalledTimes(1);
+      expect(events).toHaveBeenCalledTimes(1);
+      expect(observer).toHaveBeenCalledTimes(1);
     });
   });
 });

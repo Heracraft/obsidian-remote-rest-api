@@ -1,4 +1,16 @@
 components:
+  responses:
+    TooManyAuthenticationFailures:
+      content:
+        application/json:
+          schema:
+            "$ref": "#/components/schemas/Error"
+      description: "This source has presented too many wrong credentials -- incorrect API keys, or invalid, expired or spent signed URLs -- within the current window, and this request presented another. `Retry-After` says how many seconds remain. Any authenticated route can answer this way; a request carrying the correct API key or a valid signed URL never does."
+      headers:
+        Retry-After:
+          description: "Seconds until the window ends and wrong credentials are answered `401` again."
+          schema:
+            type: "integer"
   schemas:
     Error:
       properties:
@@ -45,9 +57,10 @@ components:
           Details: {}
       type: "object"
     NoteJson:
+      description: "A note's content and metadata. `links`, `backlinks`, and `unresolvedLinks` reflect the server's link index as it stands when the note is read. The server indexes the whole folder before it starts listening, and updates the index as files change; `state.metadataCache` on `GET /` reports when it last did."
       properties:
         backlinks:
-          description: "Vault-relative paths of files that link to this file."
+          description: "Vault-relative paths of files that link to this file, as the link index currently has them."
           items:
             type: "string"
           type: "array"
@@ -56,7 +69,7 @@ components:
         frontmatter:
           type: "object"
         links:
-          description: "Vault-relative paths of files this file links to."
+          description: "Vault-relative paths of files this file links to, as the link index currently has them."
           items:
             type: "string"
           type: "array"
@@ -80,10 +93,14 @@ components:
             type: "string"
           type: "array"
         unresolvedLinks:
-          description: "Link text found in this file that does not resolve to an existing vault file."
+          description: "Link text found in this file that does not resolve to an existing vault file, as the link index currently has it."
           items:
             type: "string"
           type: "array"
+        version:
+          description: "The file's version token, computed from the `content` returned beside it: the same value as its `ETag` and its document map's `version`. Send it as `If-Match` (quoted or bare) on a write to make the write fail, rather than overwrite a change made in between, if the file has changed."
+          example: "a1b2c3"
+          type: "string"
       required:
         - "tags"
         - "frontmatter"
@@ -205,6 +222,8 @@ components:
       description: |
         The API_KEY the server was started with, or the key it generated
         and logged on first start (kept in data.json in its data directory).
+        
+        Failed authentication is throttled. A source that presents a wrong credential -- an incorrect API key, or an invalid, expired or spent signed URL -- ten times within a minute has its further wrong credentials refused with `429` (error code `42901`) and a `Retry-After` header until the minute is up. Requests that carry the correct key or a valid signed URL are never counted or delayed, and neither are requests that present no credential at all; they are answered `401` (or, on the routes that need no authentication, served) exactly as before. The count is kept in memory per connecting address and does not survive a restart. Behind a reverse proxy every client connects from the proxy address, so wrong keys from one client throttle wrong keys from all of them.
       scheme: "bearer"
       type: "http"
 info:
@@ -214,11 +233,15 @@ info:
     - **REST API** — standard HTTP endpoints for reading and writing notes, searching vault contents, and more. Useful from scripts, applications, or any HTTP client.
     - **MCP server** — exposes the same capabilities as structured tools for AI assistants (Claude, Cursor, and other MCP-compatible clients). See the `POST /mcp/` endpoint for connection details.
     
+    ## Conditional writes
+    
+    Every write to a file accepts an `If-Match` header, so two clients editing the same note cannot silently overwrite each other. Read the file, keep the `ETag` it answers with, and send it back as `If-Match` on the write: if the file has changed in between, the write fails with `412` and nothing is written. `If-None-Match: *` makes a `PUT` create-only. The document map's `version` and note JSON's `version` are the same token as the `ETag`, and every write that changes a file answers with its new one.
+    
     ## Testing with this interface
     
     Select any operation in the sidebar, then open the **Try It** tab to send a live request to your running server.
     
-    **Authentication** — all requests require a Bearer token. In the **Try It** panel, expand the **Security** section and paste the server's API key: the `API_KEY` it was started with, or the one it logged when it generated it (kept in `data.json` in its data directory).
+    **Authentication** — all requests require a Bearer token. In the **Try It** panel, expand the **Security** section and paste the server's API key: the `API_KEY` it was started with, or the one it logged when it generated it (kept in `data.json` in its data directory). Failed authentication is throttled: ten wrong keys from one source within a minute and further wrong keys are refused with `429` until the minute is up, so if you paste the wrong key, correct it rather than retrying. Requests with the correct key are never delayed.
     
     **Certificate warning** — the server generates its own certificate authority on first run and serves a TLS certificate signed by it. Most browsers will block requests to an untrusted certificate, so you may need to download the certificate authority from `/obsidian-local-rest-api.crt` and add it as a trusted authority in your OS or browser settings before requests will go through. The steps vary by environment — search for "trust self-signed certificate" plus your OS or browser name if you're unsure. If that proves too cumbersome, you can start the server with `ENABLE_INSECURE_SERVER=true` instead and select "HTTP (insecure mode)" from the **Try It** section.
   title: "Remote REST API for Obsidian vaults"
@@ -230,21 +253,120 @@ paths:
       description: |
         Returns basic details about the server as well as your authentication status.
         
-        This is the only API request that does *not* require authentication.
+        This is the only API request that does *not* require authentication. An authenticated request additionally receives `certificateInfo`, `apiExtensions` (always empty here), and `state`.
+        
+        A request that sends an API key still has that key checked: `authenticated` reports whether it was correct, and a wrong one counts towards the failed-authentication throttle like a wrong key anywhere else, so once a source is throttled this route answers `429` to wrong keys too. A request with no key at all is not counted and always answers `200` with `authenticated: false`.
+        
+        ## State
+        
+        `state` carries observations, by namespace, that a client reads to decide whether to proceed. The server attaches no verdict.
+        
+        `state.metadataCache` reports when the link index behind a note's `links`, `backlinks`, and `unresolvedLinks` last changed. The server indexes the whole folder before it starts listening, so the index is complete from the first request: `listeningSince` is when the server started, and `lastResolvedAt` and `lastActivityAt` stay `null` until a file changes through the API, the file watcher or a rescan. The `metadataCache` event stream carries the same events as they happen.
+        
+        The same document is available to MCP clients as the `obsidian://local-rest-api/status` resource.
       responses:
         "200":
           content:
             application/json:
               schema:
                 properties:
+                  apiExtensions:
+                    description: "Authenticated requests only. Every plugin registered with the extension API: its manifest, plus the routes and MCP tools it has added."
+                    items:
+                      properties:
+                        id:
+                          type: "string"
+                        mcpTools:
+                          items:
+                            type: "string"
+                          type: "array"
+                        name:
+                          type: "string"
+                        routes:
+                          items:
+                            properties:
+                              authenticated:
+                                description: "Whether the route requires the API key."
+                                type: "boolean"
+                              path:
+                                type: "string"
+                            required:
+                              - "path"
+                              - "authenticated"
+                            type: "object"
+                          type: "array"
+                        version:
+                          type: "string"
+                      required:
+                        - "id"
+                        - "name"
+                        - "version"
+                        - "routes"
+                        - "mcpTools"
+                      type: "object"
+                    type: "array"
                   authenticated:
                     description: "Is your current request authenticated?"
                     type: "boolean"
-                  ok:
-                    description: "'OK'"
-                    type: "string"
+                  certificateInfo:
+                    description: "Authenticated requests only. Facts about the certificate the HTTPS server presents."
+                    properties:
+                      regenerateReason:
+                        description: "Why regeneration is recommended, or null when it is not. `ca-used-as-leaf` means the installation still serves a single self-signed certificate generated before the plugin began issuing a separate certificate authority."
+                        type:
+                          - "string"
+                          - "null"
+                      regenerateRecommended:
+                        description: "Whether the certificate material predates a standard the plugin now follows and should be regenerated from the settings tab."
+                        type: "boolean"
+                      validityDays:
+                        description: "Days until the certificate expires."
+                        type: "number"
+                    required:
+                      - "validityDays"
+                      - "regenerateRecommended"
+                      - "regenerateReason"
+                    type: "object"
                   service:
                     description: "'Obsidian Local REST API'"
+                    type: "string"
+                  state:
+                    additionalProperties:
+                      description: "Unused by this server, which runs no extension plugins."
+                      type:
+                        - "object"
+                        - "null"
+                    description: "Authenticated requests only. Observations, by namespace, that a client reads to decide whether to proceed; the server attaches no verdict. `metadataCache` is the server's own, and the only key this server publishes."
+                    properties:
+                      metadataCache:
+                        description: "When the link index last changed. The server indexes the whole folder before it starts listening, so the index is complete from the first request; these timestamps record updates after that, made through the API, the file watcher or a rescan."
+                        properties:
+                          lastActivityAt:
+                            description: "When the metadata cache last fired `changed`, `resolve`, or `resolved`, or null if none since `listeningSince`."
+                            format: "date-time"
+                            type:
+                              - "string"
+                              - "null"
+                          lastResolvedAt:
+                            description: "When the link index last finished updating (the metadata cache's `resolved` event), or null if it has not changed since `listeningSince`."
+                            format: "date-time"
+                            type:
+                              - "string"
+                              - "null"
+                          listeningSince:
+                            description: "When the server started. The other two fields describe the window starting here."
+                            format: "date-time"
+                            type: "string"
+                        required:
+                          - "listeningSince"
+                          - "lastResolvedAt"
+                          - "lastActivityAt"
+                        type: "object"
+                    required:
+                      - "metadataCache"
+                    type: "object"
+                  status:
+                    description: "'OK'"
                     type: "string"
                   versions:
                     properties:
@@ -255,8 +377,15 @@ paths:
                         description: "Plugin version."
                         type: "string"
                     type: "object"
+                required:
+                  - "status"
+                  - "versions"
+                  - "service"
+                  - "authenticated"
                 type: "object"
           description: "Success"
+        "429":
+          "$ref": "#/components/responses/TooManyAuthenticationFailures"
       summary: |
         Returns basic details about the server.
       tags:
@@ -466,6 +595,8 @@ paths:
               schema:
                 "$ref": "#/components/schemas/Error"
           description: "No such subscription for this emitter and event, or it has expired."
+        "429":
+          "$ref": "#/components/responses/TooManyAuthenticationFailures"
         "503":
           content:
             application/json:
@@ -518,6 +649,8 @@ paths:
               schema:
                 "$ref": "#/components/schemas/Error"
           description: "Session not found."
+        "429":
+          "$ref": "#/components/responses/TooManyAuthenticationFailures"
       summary: |
         Open a server-sent events stream for an existing sessionful MCP session.
       tags:
@@ -572,6 +705,8 @@ paths:
         | `search_query` | Search using a JsonLogic query evaluated against each note's metadata |
         | `search_simple` | Full-text search for notes containing every word of the query |
         | `tag_list` | List all tags across the vault with usage counts |
+        
+        `search_simple` returns at most the 20 highest-scoring files and the first 10 matches in each unless the call sets `maxResults` or `maxMatchesPerFile`. An unbounded search containing a common word can return megabytes, and an MCP result usually goes straight into the model's context. When anything was left out, a second text block beginning `[Search results limited:` says how much and how to see more. Its `contextLength` is at most 500 characters. `POST /search/simple/` takes the same two parameters but has no limit by default, and does not bound `contextLength`.
         
         ### Binary files
         
@@ -755,6 +890,8 @@ paths:
               schema:
                 "$ref": "#/components/schemas/Error"
           description: "Session not found. The `Mcp-Session-Id` header names a session that has ended; hand-shake again with `initialize`."
+        "429":
+          "$ref": "#/components/responses/TooManyAuthenticationFailures"
       summary: |
         Send a JSON-RPC 2.0 message to the MCP server.
       tags:
@@ -928,6 +1065,20 @@ paths:
           schema:
             default: 100
             type: "number"
+        - description: "The most files to return. The highest-scoring files are kept, and the `Total-Results` header gives how many matched in all. Unlimited when absent."
+          in: "query"
+          name: "maxResults"
+          required: false
+          schema:
+            minimum: 1
+            type: "integer"
+        - description: "The most matches to return for each file, in document order. Each file's `totalMatches` gives how many it had in all. Unlimited when absent. A query containing a common word can match thousands of times in a single file; this keeps such a result a manageable size."
+          in: "query"
+          name: "maxMatchesPerFile"
+          required: false
+          schema:
+            minimum: 1
+            type: "integer"
       responses:
         "200":
           content:
@@ -960,9 +1111,23 @@ paths:
                       type: "array"
                     score:
                       type: "number"
+                    totalMatches:
+                      description: "How many matches the file had in all. Larger than the length of `matches` when `maxMatchesPerFile` left some out."
+                      type: "number"
                   type: "object"
                 type: "array"
           description: "Success"
+          headers:
+            Total-Results:
+              description: "How many files matched in all. Larger than the number of items returned when `maxResults` left some out."
+              schema:
+                type: "integer"
+        "400":
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Error"
+          description: "No `query` parameter, or a `maxResults` or `maxMatchesPerFile` that is not a single positive integer."
       summary: |
         Search for documents matching a specified text query
       tags:
@@ -1068,6 +1233,28 @@ paths:
             schema:
               format: "path"
               type: "string"
+          - description: |
+              Write only if the file is still the version you read. Send the `ETag` from
+              a `GET` of the file (or from a previous write), or the `version` from its
+              document map or note JSON -- they are the same token. A comma-separated
+              list matches if any entry does, and `*` matches any file that exists.
+              
+              If the file has changed since, or does not exist, the request fails with
+              `412` (error code `41200`) and nothing is written; read the file again and
+              redo the edit against what is there now. Tags are compared strongly: a
+              weak `W/"…"` tag never matches. The tag may be sent quoted, as RFC 9110
+              writes it, or bare. A value that is neither `*` nor an entity-tag list is
+              refused with `400` (error code `40024`).
+              
+              Writes made through this API are queued per file, so two requests that
+              hold the same tag cannot both pass the check: the first to arrive writes,
+              and the second fails with `412`.
+            in: "header"
+            name: "If-Match"
+            required: false
+            schema:
+              example: "\"a1b2c3\""
+              type: "string"
         responses:
           "204":
             description: "File successfully copied."
@@ -1108,6 +1295,12 @@ paths:
                 schema:
                   "$ref": "#/components/schemas/Error"
             description: "Destination file already exists."
+          "412":
+            content:
+              application/json:
+                schema:
+                  "$ref": "#/components/schemas/Error"
+            description: "Precondition Failed: an `If-Match` or `If-None-Match` header did not hold against the file as it is now -- it has changed since the version `If-Match` named, no longer exists, or (under `If-None-Match: *`) already exists. Nothing was written. The message names the file's current version."
         summary: |
           Copy a file to a new location in your vault.
         tags:
@@ -1141,6 +1334,28 @@ paths:
             required: true
             schema:
               format: "path"
+              type: "string"
+          - description: |
+              Write only if the file is still the version you read. Send the `ETag` from
+              a `GET` of the file (or from a previous write), or the `version` from its
+              document map or note JSON -- they are the same token. A comma-separated
+              list matches if any entry does, and `*` matches any file that exists.
+              
+              If the file has changed since, or does not exist, the request fails with
+              `412` (error code `41200`) and nothing is written; read the file again and
+              redo the edit against what is there now. Tags are compared strongly: a
+              weak `W/"…"` tag never matches. The tag may be sent quoted, as RFC 9110
+              writes it, or bare. A value that is neither `*` nor an entity-tag list is
+              refused with `400` (error code `40024`).
+              
+              Writes made through this API are queued per file, so two requests that
+              hold the same tag cannot both pass the check: the first to arrive writes,
+              and the second fails with `412`.
+            in: "header"
+            name: "If-Match"
+            required: false
+            schema:
+              example: "\"a1b2c3\""
               type: "string"
         responses:
           "204":
@@ -1182,6 +1397,12 @@ paths:
                 schema:
                   "$ref": "#/components/schemas/Error"
             description: "Destination file already exists."
+          "412":
+            content:
+              application/json:
+                schema:
+                  "$ref": "#/components/schemas/Error"
+            description: "Precondition Failed: an `If-Match` or `If-None-Match` header did not hold against the file as it is now -- it has changed since the version `If-Match` named, no longer exists, or (under `If-None-Match: *`) already exists. Nothing was written. The message names the file's current version."
         summary: |
           Move a file to a new location in your vault.
         tags:
@@ -1206,6 +1427,28 @@ paths:
           schema:
             format: "path"
             type: "string"
+        - description: |
+            Write only if the file is still the version you read. Send the `ETag` from
+            a `GET` of the file (or from a previous write), or the `version` from its
+            document map or note JSON -- they are the same token. A comma-separated
+            list matches if any entry does, and `*` matches any file that exists.
+            
+            If the file has changed since, or does not exist, the request fails with
+            `412` (error code `41200`) and nothing is written; read the file again and
+            redo the edit against what is there now. Tags are compared strongly: a
+            weak `W/"…"` tag never matches. The tag may be sent quoted, as RFC 9110
+            writes it, or bare. A value that is neither `*` nor an entity-tag list is
+            refused with `400` (error code `40024`).
+            
+            Writes made through this API are queued per file, so two requests that
+            hold the same tag cannot both pass the check: the first to arrive writes,
+            and the second fails with `412`.
+          in: "header"
+          name: "If-Match"
+          required: false
+          schema:
+            example: "\"a1b2c3\""
+            type: "string"
       responses:
         "204":
           description: "Success"
@@ -1228,6 +1471,12 @@ paths:
                 "$ref": "#/components/schemas/Error"
           description: |
             Your path references a directory instead of a file; this request method is valid only for updating files.
+        "412":
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Error"
+          description: "Precondition Failed: an `If-Match` or `If-None-Match` header did not hold against the file as it is now -- it has changed since the version `If-Match` named, no longer exists, or (under `If-None-Match: *`) already exists. Nothing was written. The message names the file's current version."
       summary: |
         Delete a particular file in your vault.
       tags:
@@ -1406,7 +1655,7 @@ paths:
                   headings:
                     "$ref": "#/components/schemas/HeadingTree"
                   version:
-                    description: "Content-hash token for the file; pass it back as a PATCH `ifMatch` to make an edit conditional on the file being unchanged."
+                    description: "Content-hash token for the file, the same value as its `ETag`; pass it back as a PATCH `ifMatch`, or as `If-Match` on any write, to make the write conditional on the file being unchanged."
                     example: "a1b2c3"
                     type: "string"
                 type: "object"
@@ -1435,6 +1684,11 @@ paths:
               required: false
               schema:
                 example: "notes/file.md"
+                type: "string"
+            ETag:
+              description: "The file's version, as a strong entity tag -- the same token as the document map's `version` and note JSON's `version`. Send it as `If-Match` on a write to make that write fail, rather than overwrite a change made in between, if the file has changed. Sent with the file itself, a section of it, and the document map, all of which depend only on the file's bytes; a matching `If-None-Match` on those reads is answered `304 Not Modified`. Not sent as this token with `Accept: text/html` or note JSON, which also depend on other files (embeds, backlinks) -- read note JSON's `version` field instead."
+              schema:
+                example: "\"a1b2c3\""
                 type: "string"
         "400":
           content:
@@ -1673,6 +1927,8 @@ paths:
         
         Pass `ifMatch` with the `version` token from a document map (see below). If the file changed since, the patch fails with `412` and the file is untouched — refetch and retry.
         
+        The `If-Match` and `If-None-Match` headers work here too, in every mode, exactly as on the other writes: `If-Match` takes the same token (the `ETag` from a `GET` of the file, quoted or bare), a list of them, or `*`. When a JSON instruction carries `ifMatch` and the request also sends `If-Match`, both must hold. A successful patch answers with the patched file's version in `ETag`, ready for the next conditional edit.
+        
         ## Identifying patch targets in a file
         
         Issue a GET request to `/vault/{path}` with an `Accept` header of `application/vnd.olrapi.document-map+json` to get the headings, block references, and frontmatter fields present in the file (and its `version` token). If a heading has a duplicate sibling (same text, same parent) or a block reference ID repeats, only the first occurrence keeps its plain-text/id key — each later occurrence's key carries a non-printable marker suffix; copy it verbatim from the map into `target` rather than typing it by hand. See "Targeting a Sub-part of your Document" for details.
@@ -1686,7 +1942,7 @@ paths:
         - **URL path elements**, exactly as GET/PUT/POST use them: `PATCH /vault/note.md/heading/A/B`. No version header needed.
         - **`Target-Type` / `Target` headers**, together with an explicit `Markdown-Patch-Version: 2`. The `Target` encoding is type-dependent, mirroring the instruction's `target` field: a heading Target is **JSON, percent-encoded** — `["A","B"]` sent as `%5B%22A%22%2C%22B%22%5D`, or `null` for the document root — while block and frontmatter Targets are the plain id/key (percent-encoded if non-ASCII). Because `Target` headers on a PATCH are ambiguous with the deprecated 1.x format, omitting the version header fails loudly with `400 PatchHeaderTargetingRequiresExplicitVersion` rather than guessing.
         
-        The remaining fields map to headers: `Operation` (required), `Target-Scope` (all four scopes, including `parent`), `Within` (the instruction's `within` index as a plain integer, e.g. `-1` — splice into one of the section's body blocks instead of adding a new one), `Create-Target-If-Missing`, `Reject-If-Content-Preexists`, `If-Match` (the document-map `version` token, bare or ETag-quoted), and `Destination` (a move's destination object as percent-encoded JSON). The 1.x-only `Target-Delimiter` and `Trim-Target-Whitespace` headers are rejected.
+        The remaining fields map to headers: `Operation` (required), `Target-Scope` (all four scopes, including `parent`), `Within` (the instruction's `within` index as a plain integer, e.g. `-1` — splice into one of the section's body blocks instead of adding a new one), `Create-Target-If-Missing`, `Reject-If-Content-Preexists`, `If-Match` (a precondition on the file, as on every write: the document-map `version` token, bare or ETag-quoted), and `Destination` (a move's destination object as percent-encoded JSON). The 1.x-only `Target-Delimiter` and `Trim-Target-Whitespace` headers are rejected.
         
         The body is the payload carrier, chosen by its content type:
         
@@ -1871,16 +2127,6 @@ paths:
           required: false
           schema:
             type: "string"
-        - description: |
-            Raw-content mode: the instruction's `ifMatch` optimistic-concurrency
-            token — the `version` from a document map, bare or wrapped in one pair
-            of double quotes (RFC 9110 ETag style). A mismatch fails with `412` and
-            leaves the file untouched.
-          in: "header"
-          name: "If-Match"
-          required: false
-          schema:
-            type: "string"
         - description: "If the specified Target does not exist, create it?"
           in: "header"
           name: "Create-Target-If-Missing"
@@ -1900,6 +2146,40 @@ paths:
             enum:
               - "true"
               - "false"
+            type: "string"
+        - description: |
+            Write only if the file is still the version you read. Send the `ETag` from
+            a `GET` of the file (or from a previous write), or the `version` from its
+            document map or note JSON -- they are the same token. A comma-separated
+            list matches if any entry does, and `*` matches any file that exists.
+            
+            If the file has changed since, or does not exist, the request fails with
+            `412` (error code `41200`) and nothing is written; read the file again and
+            redo the edit against what is there now. Tags are compared strongly: a
+            weak `W/"…"` tag never matches. The tag may be sent quoted, as RFC 9110
+            writes it, or bare. A value that is neither `*` nor an entity-tag list is
+            refused with `400` (error code `40024`).
+            
+            Writes made through this API are queued per file, so two requests that
+            hold the same tag cannot both pass the check: the first to arrive writes,
+            and the second fails with `412`.
+          in: "header"
+          name: "If-Match"
+          required: false
+          schema:
+            example: "\"a1b2c3\""
+            type: "string"
+        - description: |
+            `*` writes only if nothing exists at the path yet -- a create that will
+            not overwrite. A list of entity tags instead fails the write if the file is
+            currently at any of those versions. A failed precondition is `412` (error
+            code `41200`) and nothing is written; a malformed value is `400` (error
+            code `40024`).
+          in: "header"
+          name: "If-None-Match"
+          required: false
+          schema:
+            example: "*"
             type: "string"
       requestBody:
         content:
@@ -1989,6 +2269,11 @@ paths:
               schema:
                 example: "notes/file.md"
                 type: "string"
+            ETag:
+              description: "The file's version after this write, as a strong entity tag: send it as `If-Match` on your next write to make that one conditional too, without reading the file again."
+              schema:
+                example: "\"a1b2c3\""
+                type: "string"
             Markdown-Patch-Warnings:
               description: "Present only when the patch produced warnings: a percent-encoded JSON array of `{ code, message }` objects (percent-encoded because a warning message embeds document text verbatim, which may contain non-ASCII characters that are not valid in a raw header value). Decode with `decodeURIComponent` before parsing as JSON."
               schema:
@@ -2029,7 +2314,7 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/Error"
-          description: "Precondition Failed: the `ifMatch` token did not match the current document version; the file was not modified."
+          description: "Precondition Failed: an `If-Match` or `If-None-Match` header, or the JSON instruction's own `ifMatch` field, did not hold against the file as it is now. The file was not modified; the message names its current version."
         "422":
           content:
             application/json:
@@ -2132,6 +2417,40 @@ paths:
               - "true"
               - "false"
             type: "string"
+        - description: |
+            Write only if the file is still the version you read. Send the `ETag` from
+            a `GET` of the file (or from a previous write), or the `version` from its
+            document map or note JSON -- they are the same token. A comma-separated
+            list matches if any entry does, and `*` matches any file that exists.
+            
+            If the file has changed since, or does not exist, the request fails with
+            `412` (error code `41200`) and nothing is written; read the file again and
+            redo the edit against what is there now. Tags are compared strongly: a
+            weak `W/"…"` tag never matches. The tag may be sent quoted, as RFC 9110
+            writes it, or bare. A value that is neither `*` nor an entity-tag list is
+            refused with `400` (error code `40024`).
+            
+            Writes made through this API are queued per file, so two requests that
+            hold the same tag cannot both pass the check: the first to arrive writes,
+            and the second fails with `412`.
+          in: "header"
+          name: "If-Match"
+          required: false
+          schema:
+            example: "\"a1b2c3\""
+            type: "string"
+        - description: |
+            `*` writes only if nothing exists at the path yet -- a create that will
+            not overwrite. A list of entity tags instead fails the write if the file is
+            currently at any of those versions. A failed precondition is `412` (error
+            code `41200`) and nothing is written; a malformed value is `400` (error
+            code `40024`).
+          in: "header"
+          name: "If-None-Match"
+          required: false
+          schema:
+            example: "*"
+            type: "string"
       requestBody:
         content:
           text/markdown:
@@ -2157,12 +2476,23 @@ paths:
               schema:
                 example: "notes/file.md"
                 type: "string"
+            ETag:
+              description: "The file's version after this write, as a strong entity tag: send it as `If-Match` on your next write to make that one conditional too, without reading the file again."
+              schema:
+                example: "\"a1b2c3\""
+                type: "string"
             Markdown-Patch-Warnings:
               description: "Present only when the write produced warnings: a percent-encoded JSON array of `{ code, message }` objects. Decode with `decodeURIComponent` before parsing as JSON."
               schema:
                 type: "string"
         "204":
           description: "Success; content appended to end of file."
+          headers:
+            ETag:
+              description: "The file's version after this write, as a strong entity tag: send it as `If-Match` on your next write to make that one conditional too, without reading the file again."
+              schema:
+                example: "\"a1b2c3\""
+                type: "string"
         "400":
           content:
             application/json:
@@ -2188,6 +2518,12 @@ paths:
               schema:
                 "$ref": "#/components/schemas/Error"
           description: "`Reject-If-Content-Preexists` was set and the content already appears in the targeted section."
+        "412":
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Error"
+          description: "Precondition Failed: an `If-Match` or `If-None-Match` header did not hold against the file as it is now -- it has changed since the version `If-Match` named, no longer exists, or (under `If-None-Match: *`) already exists. Nothing was written. The message names the file's current version."
       summary: |
         Append content to a new or existing file.
       tags:
@@ -2294,6 +2630,40 @@ paths:
           required: false
           schema:
             type: "string"
+        - description: |
+            Write only if the file is still the version you read. Send the `ETag` from
+            a `GET` of the file (or from a previous write), or the `version` from its
+            document map or note JSON -- they are the same token. A comma-separated
+            list matches if any entry does, and `*` matches any file that exists.
+            
+            If the file has changed since, or does not exist, the request fails with
+            `412` (error code `41200`) and nothing is written; read the file again and
+            redo the edit against what is there now. Tags are compared strongly: a
+            weak `W/"…"` tag never matches. The tag may be sent quoted, as RFC 9110
+            writes it, or bare. A value that is neither `*` nor an entity-tag list is
+            refused with `400` (error code `40024`).
+            
+            Writes made through this API are queued per file, so two requests that
+            hold the same tag cannot both pass the check: the first to arrive writes,
+            and the second fails with `412`.
+          in: "header"
+          name: "If-Match"
+          required: false
+          schema:
+            example: "\"a1b2c3\""
+            type: "string"
+        - description: |
+            `*` writes only if nothing exists at the path yet -- a create that will
+            not overwrite. A list of entity tags instead fails the write if the file is
+            currently at any of those versions. A failed precondition is `412` (error
+            code `41200`) and nothing is written; a malformed value is `400` (error
+            code `40024`).
+          in: "header"
+          name: "If-None-Match"
+          required: false
+          schema:
+            example: "*"
+            type: "string"
       requestBody:
         content:
           "*/*":
@@ -2322,12 +2692,23 @@ paths:
               schema:
                 example: "notes/file.md"
                 type: "string"
+            ETag:
+              description: "The file's version after this write, as a strong entity tag: send it as `If-Match` on your next write to make that one conditional too, without reading the file again."
+              schema:
+                example: "\"a1b2c3\""
+                type: "string"
             Markdown-Patch-Warnings:
               description: "Present only when the write produced warnings: a percent-encoded JSON array of `{ code, message }` objects. Decode with `decodeURIComponent` before parsing as JSON."
               schema:
                 type: "string"
         "204":
           description: "Success; entire file replaced."
+          headers:
+            ETag:
+              description: "The file's version after this write, as a strong entity tag: send it as `If-Match` on your next write to make that one conditional too, without reading the file again."
+              schema:
+                example: "\"a1b2c3\""
+                type: "string"
         "400":
           content:
             application/json:
@@ -2354,6 +2735,12 @@ paths:
               schema:
                 "$ref": "#/components/schemas/Error"
           description: "`Reject-If-Content-Preexists` was set and the content already appears in the targeted section."
+        "412":
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Error"
+          description: "Precondition Failed: an `If-Match` or `If-None-Match` header did not hold against the file as it is now -- it has changed since the version `If-Match` named, no longer exists, or (under `If-None-Match: *`) already exists. Nothing was written. The message names the file's current version."
       summary: |
         Create a new file in your vault or update the content of an existing one.
       tags:

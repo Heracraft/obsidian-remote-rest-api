@@ -144,13 +144,20 @@ A release is an annotated tag `X.Y.Z` on `main`. Pushing it makes `.github/workf
 
    Read the current version from `package.json`. Ask the user whether this is a **major**, **minor**, or **patch** bump and calculate the new version number from their answer; do not ask them to supply the version number directly.
 
-2. Delete `package-lock.json` and regenerate it:
+2. Edit the `version` field in `package.json` to the new version number. The server reports it as `manifest.version` in `GET /`.
+
+3. Delete `node_modules` **and** `package-lock.json`, then regenerate the lockfile:
    ```
-   rm package-lock.json
+   rm -rf node_modules package-lock.json
    npm i
    ```
 
-3. Edit the `version` field in `package.json` to the new version number. The server reports it as `manifest.version` in `GET /`.
+   With `node_modules` in place, npm records only this machine's optional platform packages (one `@esbuild/*` binary instead of all of them), and npm 11's `npm ci` in the image build then fails with `Missing: @esbuild/... from lock file`. Regenerating before step 2 leaves the lockfile naming the previous version. Check both before moving on:
+   ```
+   node -e 'const p=require("./package.json"),l=require("./package-lock.json");if(p.version!==l.version||p.version!==l.packages[""].version)throw new Error(`lockfile is ${l.version}, package.json is ${p.version}`)'
+   rm -rf node_modules
+   npx -y npm@11 ci
+   ```
 
 4. Stage `package.json` and `package-lock.json` and create a commit named `Release X.Y.Z`.
 
