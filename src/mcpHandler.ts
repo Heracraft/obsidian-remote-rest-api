@@ -46,7 +46,16 @@ import {
   EVENT_EMITTERS,
   EventStreams,
   STREAMABLE_EVENTS,
+  createEventPolicyFilter,
 } from "./events";
+import {
+  AccessDeniedError,
+  getActivePolicy,
+  getActivePrincipal,
+  type AccessControl,
+  type AccessPolicy,
+  type VaultCapability,
+} from "./accessControl";
 import {
   UrlSigner,
   buildSignedUrl,
@@ -336,6 +345,36 @@ interface Session {
   server: McpServer;
   transport: NodeStreamableHTTPServerTransport;
   handles: Map<string, RegistrationHandle>;
+  principalId?: string;
+  expiresAt?: number;
+}
+
+const TOOL_CAPABILITIES: Record<string, VaultCapability[]> = {
+  vault_list: ["read"],
+  vault_read: ["read"],
+  vault_read_binary: ["read"],
+  vault_get_document_map: ["read"],
+  search_query: ["read"],
+  search_simple: ["read"],
+  tag_list: ["read"],
+  vault_get_download_url: ["read"],
+  vault_write: ["write"],
+  vault_patch: ["write"],
+  vault_get_upload_url: ["write"],
+  vault_append: ["append"],
+  vault_delete: ["delete"],
+  vault_move: ["move", "read", "write"],
+  vault_copy: ["read", "write"],
+  events_get_listener_url: ["events"],
+};
+
+function toolAllowedByPolicy(registrationKey: string, policy: AccessPolicy): boolean {
+  if (policy.isFullAccess()) return true;
+  if (!registrationKey.startsWith("tool:")) return true;
+  const name = registrationKey.slice("tool:".length);
+  const required = TOOL_CAPABILITIES[name];
+  if (!required) return true;
+  return required.every((cap) => policy.canAny(cap));
 }
 
 // search_simple's limits when the caller gives none. Unlike REST, where a script
@@ -408,6 +447,7 @@ export class McpHandler {
   private readonly imageScaler: ImageScaler | null;
   private readonly serverStatus: (() => Promise<Record<string, unknown>>) | null;
   private readonly openApiSpec: OpenApiSpec;
+  private readonly accessControl: AccessControl | null;
   // Handles for the tools that only exist while signed URLs are enabled, so the setting
   // can be toggled without rebuilding the handler.
   private signedUrlToolHandles: Array<{ remove: () => void }> = [];
@@ -421,6 +461,7 @@ export class McpHandler {
       /** Where `events_get_listener_url` registers subscriptions; without it the tool is absent. */
       events?: EventStreams;
       openApiSpec?: OpenApiSpec;
+      accessControl?: AccessControl;
       /**
        * Reads the document an authenticated `GET /` would return, for the
        * `server-status` resource; without it the resource is absent.
@@ -432,6 +473,7 @@ export class McpHandler {
     this.events = options.events ?? null;
     this.serverStatus = options.serverStatus ?? null;
     this.openApiSpec = options.openApiSpec ?? new OpenApiSpec(openapiYaml);
+    this.accessControl = options.accessControl ?? null;
     this.imageScaler =
       options.imageScaler !== undefined
         ? options.imageScaler
@@ -484,12 +526,48 @@ export class McpHandler {
     return requestBaseUrl(req);
   }
 
+  private effectiveTtlSeconds(requestedSeconds: number): number {
+    const clamped = clampSignedUrlTtl(requestedSeconds);
+    const principal = getActivePrincipal();
+    if (principal?.expiresAt !== undefined) {
+      const remaining = Math.floor(principal.expiresAt - Date.now() / 1000);
+      if (remaining <= 0) {
+        throw new AccessDeniedError("This credential has expired.", "read");
+      }
+      return Math.min(clamped, remaining);
+    }
+    return clamped;
+  }
+
+  private assertScopeAccess(
+    capability: "read" | "write",
+    vaultPath: string,
+  ): void {
+    if (typeof this.ops.assertAccess === "function") {
+      this.ops.assertAccess(capability, vaultPath);
+    } else if (!getActivePolicy().can(capability, vaultPath)) {
+      throw new AccessDeniedError(
+        `Path '${vaultPath}' is outside this credential's '${capability}' scope.`,
+        capability,
+        vaultPath,
+      );
+    }
+  }
+
   private signedUrlFor(
     method: "GET" | "PUT",
     normalizedPath: string,
     extraQuery: Record<string, string> = {},
   ): { url: string; expiresAt: string } {
-    const params = this.signer.sign(method, normalizedPath, this.signedUrlTtlSeconds);
+    this.assertScopeAccess(method === "GET" ? "read" : "write", normalizedPath);
+    const principal = getActivePrincipal();
+    const ttl = this.effectiveTtlSeconds(this.signedUrlTtlSeconds);
+    const params = this.signer.sign(
+      method,
+      normalizedPath,
+      ttl,
+      principal && principal.kind !== "legacy" ? principal.id : undefined,
+    );
     return {
       url: buildSignedUrl(this.baseUrlFromRequest(), normalizedPath, params, extraQuery),
       expiresAt: new Date(params.exp * 1000).toISOString(),
@@ -514,6 +592,7 @@ export class McpHandler {
   }
 
   private existingFile(path: string): TFile {
+    this.assertScopeAccess("read", path);
     const file = this.ops.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) throw new Error(`File not found: ${path}`);
     return file;
@@ -709,8 +788,10 @@ export class McpHandler {
       capabilities: { tools: {}, resources: {}, prompts: {} },
       cacheHints: CACHE_HINTS,
     });
+    const policy = getActivePolicy();
     const handles = new Map<string, RegistrationHandle>();
     for (const [key, registration] of this.registrations) {
+      if (!toolAllowedByPolicy(key, policy)) continue;
       handles.set(key, registration.apply(server));
     }
     return { server, handles };
@@ -1022,11 +1103,18 @@ export class McpHandler {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
 
     if (!sessionId) {
+      const principal = getActivePrincipal();
       const { server, handles } = this.buildServer();
       const transport = new NodeStreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (id) => {
-          this.sessions.set(id, { server, transport, handles });
+          this.sessions.set(id, {
+            server,
+            transport,
+            handles,
+            principalId: principal?.id,
+            expiresAt: principal?.expiresAt,
+          });
         },
         onsessionclosed: (id) => {
           this.sessions.delete(id);
@@ -1045,7 +1133,37 @@ export class McpHandler {
       res.status(404).json({ error: "Session not found" });
       return;
     }
+    const principal = getActivePrincipal();
+    if (session.principalId && principal?.id !== session.principalId) {
+      res.status(403).json({
+        errorCode: 40323,
+        error: "Session belongs to a different credential.",
+      });
+      return;
+    }
+    if (
+      session.principalId &&
+      this.accessControl &&
+      !this.accessControl.isPrincipalActive(session.principalId, session.expiresAt)
+    ) {
+      this.sessions.delete(sessionId);
+      void session.transport.close().catch(() => {});
+      res.status(401).json({
+        errorCode: 40101,
+        error: "Credential for this session is expired or revoked.",
+      });
+      return;
+    }
     await session.transport.handleRequest(req, res, req.body);
+  }
+
+  /** Close every active session belonging to `principalId` (e.g. on token revoke). */
+  public revokePrincipal(principalId: string): void {
+    for (const [sessionId, session] of [...this.sessions.entries()]) {
+      if (session.principalId !== principalId) continue;
+      this.sessions.delete(sessionId);
+      void session.transport.close().catch(() => {});
+    }
   }
 
   /**
@@ -1224,6 +1342,13 @@ export class McpHandler {
         filter?: Record<string, unknown>;
         ttlSeconds?: number;
       }) => {
+        const policy = getActivePolicy();
+        if (!policy.canAny("events")) {
+          throw new AccessDeniedError(
+            "This credential does not have the 'events' capability.",
+            "events",
+          );
+        }
         if (!events.isStreamable(emitter, event)) {
           const available = Object.entries(events.supportedEvents())
             .map(([name, names]) => `${name}: ${names.join(", ")}`)
@@ -1233,14 +1358,37 @@ export class McpHandler {
           );
         }
         const hasFilter = filter !== undefined && Object.keys(filter).length > 0;
-        const grant = events.createListener(
-          emitter,
-          event,
-          hasFilter ? filter : null,
-          clampSignedUrlTtl(ttlSeconds ?? this.signedUrlTtlSeconds),
-          this.baseUrlFromRequest(),
-          this.signer,
-        );
+        const principal = getActivePrincipal();
+        const effectiveTtl = this.effectiveTtlSeconds(ttlSeconds ?? this.signedUrlTtlSeconds);
+        const accessControl = this.accessControl;
+        const policyOptions =
+          principal && principal.kind !== "legacy"
+            ? {
+                principalId: principal.id,
+                isActive: accessControl
+                  ? () => accessControl.isPrincipalActive(principal.id, principal.expiresAt)
+                  : undefined,
+                filterEvent: createEventPolicyFilter(policy, (p) => this.ops.canReadPath(p)),
+              }
+            : undefined;
+        const grant = policyOptions
+          ? events.createListener(
+              emitter,
+              event,
+              hasFilter ? filter : null,
+              effectiveTtl,
+              this.baseUrlFromRequest(),
+              this.signer,
+              policyOptions,
+            )
+          : events.createListener(
+              emitter,
+              event,
+              hasFilter ? filter : null,
+              effectiveTtl,
+              this.baseUrlFromRequest(),
+              this.signer,
+            );
         return this.text({
           url: grant.url,
           expiresAt: grant.expiresAt,
@@ -1305,6 +1453,7 @@ export class McpHandler {
         scope?: "content" | "marker" | "markerAndContent";
       }) => {
         const filePath = this.vaultPath(path);
+        this.assertScopeAccess("read", filePath);
         const file = this.ops.app.vault.getAbstractFileByPath(filePath);
         if (!(file instanceof TFile)) throw new Error(`File not found: ${path}`);
         if ((targetType == null) !== (target == null)) {
@@ -1723,7 +1872,9 @@ export class McpHandler {
       { path: z.string().describe(VAULT_PATH_DESCRIPTION) },
       READ_ONLY_ANNOTATIONS,
       async ({ path }: { path: string }) => {
-        const file = this.ops.app.vault.getAbstractFileByPath(this.vaultPath(path));
+        const filePath = this.vaultPath(path);
+        this.assertScopeAccess("read", filePath);
+        const file = this.ops.app.vault.getAbstractFileByPath(filePath);
         if (!(file instanceof TFile)) throw new Error(`File not found: ${path}`);
         const map = await this.ops.getDocumentMapV2Object(file);
         return this.text(map);
@@ -1781,6 +1932,9 @@ export class McpHandler {
       },
       READ_ONLY_ANNOTATIONS,
       async ({ query }: { query: unknown }) => {
+        if (!getActivePolicy().canAny("read")) {
+          throw new AccessDeniedError("This credential does not have 'read' access.", "read");
+        }
         const results = await this.ops.searchJsonLogic(query);
         return this.text(results);
       },
@@ -1823,6 +1977,9 @@ export class McpHandler {
         maxResults?: number;
         maxMatchesPerFile?: number;
       }) => {
+        if (!getActivePolicy().canAny("read")) {
+          throw new AccessDeniedError("This credential does not have 'read' access.", "read");
+        }
         const { results, totalResults } = await this.ops.simpleSearch(query, {
           contextLength,
           maxResults,
@@ -1863,6 +2020,9 @@ export class McpHandler {
       {},
       READ_ONLY_ANNOTATIONS,
       async () => {
+        if (!getActivePolicy().canAny("read")) {
+          throw new AccessDeniedError("This credential does not have 'read' access.", "read");
+        }
         return this.text({ tags: this.ops.getAllTags() });
       },
     );

@@ -7,7 +7,13 @@ import {
   prepareSimpleSearch,
   TFile,
 } from "obsidian";
+import fs from "fs";
 import path from "path";
+import {
+  AccessDeniedError,
+  getActivePolicy,
+  type VaultCapability,
+} from "./accessControl";
 import {
   applyPatch,
   getDocumentMap,
@@ -205,23 +211,82 @@ export class VaultOperations {
     );
   }
 
+  /** Resolve `filePath` through on-disk symlinks relative to the vault root,
+   *  returning `null` when a symlink escapes the vault root, or `undefined`
+   *  when the adapter has no disk path (e.g. unit test mocks). */
+  private resolveRealVaultPath(filePath: string): string | null | undefined {
+    const disk = onDiskAccessFor(this.app.vault.adapter);
+    if (!disk) return undefined;
+    let baseReal: string;
+    try {
+      baseReal = fs.realpathSync(disk.basePath);
+    } catch {
+      return undefined;
+    }
+    const cleaned = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
+    const candidate = cleaned ? path.resolve(baseReal, cleaned) : baseReal;
+    const tail: string[] = [];
+    let cursor = candidate;
+    for (;;) {
+      try {
+        const resolved = fs.realpathSync(cursor);
+        const full = tail.length > 0 ? path.join(resolved, ...tail.reverse()) : resolved;
+        const rel = path.relative(baseReal, full);
+        if (rel === "") return "";
+        if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+          return null;
+        }
+        return rel.replace(/\\/g, "/");
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+        const parent = path.dirname(cursor);
+        if (parent === cursor) return null;
+        tail.push(path.basename(cursor));
+        cursor = parent;
+      }
+    }
+  }
+
+  /** Enforce the active credential's capability and path scope on `filePath`. */
+  assertAccess(capability: VaultCapability, filePath: string, label = "Path"): void {
+    const policy = getActivePolicy();
+    if (policy.isFullAccess()) return;
+    const realPath = this.resolveRealVaultPath(filePath);
+    if (!policy.can(capability, filePath, realPath)) {
+      throw new AccessDeniedError(
+        `${label} '${filePath}' is outside this credential's '${capability}' scope.`,
+        capability,
+        filePath,
+      );
+    }
+  }
+
+  /** Check whether the active credential may read `filePath` (used for filtering
+   *  bulk reads, listings, backlinks, and links). */
+  canReadPath(filePath: string): boolean {
+    const policy = getActivePolicy();
+    if (policy.isFullAccess()) return true;
+    const realPath = this.resolveRealVaultPath(filePath);
+    return policy.can("read", filePath, realPath);
+  }
+
   /** The indexed markdown files a bulk read -- a search, the tag census -- may
    *  touch: everything Obsidian indexes, minus whatever lives in the
-   *  configuration directory. Obsidian never indexes a dot-directory itself, so
-   *  a config-dir file only gets here through a symlink the owner planted in the
-   *  vault; a direct read of that path is refused, and a search handing its
-   *  contents out instead would be the same disclosure by another route. The
-   *  matcher is built once per call so the whole index costs one on-disk lookup
-   *  per directory, not per file. */
+   *  configuration directory and outside the active credential's read scope. */
   private readableMarkdownFiles(): TFile[] {
     const files = this.app.vault.getMarkdownFiles();
-    if (this.settings.enableConfigDirAccess) return files;
+    const policy = getActivePolicy();
+    const scopedFiles = policy.isFullAccess()
+      ? files
+      : files.filter((file) => this.canReadPath(file.path));
+    if (this.settings.enableConfigDirAccess) return scopedFiles;
     const inConfigDir = configDirMatcher(
       this.app.vault.configDir,
       onDiskAccessFor(this.app.vault.adapter),
       this.linkMemo,
     );
-    const readable = files.filter(
+    const readable = scopedFiles.filter(
       (file) => !inConfigDir(file.path, `${file.stat.ctime}:${file.stat.mtime}:${file.stat.size}`),
     );
     // Forget files that have left the index, so the memo tracks the vault's
@@ -279,6 +344,7 @@ export class VaultOperations {
    *  directly. */
   async readBinaryPath(filePath: string): Promise<ArrayBuffer> {
     this.assertContained(filePath);
+    this.assertAccess("read", filePath);
     return this.app.vault.adapter.readBinary(filePath);
   }
 
@@ -329,6 +395,7 @@ export class VaultOperations {
   }
 
   async getDocumentMapObject(file: TFile): Promise<DocumentMapObject> {
+    this.assertAccess("read", file.path);
     const content = await this.app.vault.adapter.read(file.path);
     const documentMap = getDocumentMap(content);
 
@@ -350,6 +417,7 @@ export class VaultOperations {
    * precondition.
    */
   async getDocumentMapV2Object(file: TFile): Promise<PublicMap> {
+    this.assertAccess("read", file.path);
     const content = await this.app.vault.adapter.read(file.path);
     return projectMap(buildModel(content));
   }
@@ -370,6 +438,7 @@ export class VaultOperations {
     target: ReadTarget,
     content?: string,
   ): Promise<ReadResult> {
+    this.assertAccess("read", file.path);
     const text = content ?? (await this.app.vault.adapter.read(file.path));
     return readTarget(text, target);
   }
@@ -380,6 +449,7 @@ export class VaultOperations {
     target: string,
     targetDelimiter = "::",
   ): Promise<unknown> {
+    this.assertAccess("read", file.path);
     const content = await this.app.vault.adapter.read(file.path);
     const documentMap = getDocumentMap(content);
 
@@ -457,6 +527,7 @@ export class VaultOperations {
     // that this API may read it. Gated here so a caller handing over a TFile it
     // found by other means is held to the same rule as one naming a path.
     this.assertContained(file.path);
+    this.assertAccess("read", file.path);
     const metadata = await this.metadataObjectFor(file, backlinksIndex, includeContent, content);
     // Hashed from the text being returned, so the token always describes the
     // content beside it. For a valid UTF-8 file -- every note -- that is the same
@@ -488,9 +559,12 @@ export class VaultOperations {
       .map((tag) => tag.replace(/^#/, ""))
       .filter((value, index, self) => self.indexOf(value) === index);
 
-    const links = Object.keys(
+    const rawLinks = Object.keys(
       this.app.metadataCache.resolvedLinks[file.path] ?? {},
     );
+    const links = getActivePolicy().isFullAccess()
+      ? rawLinks
+      : rawLinks.filter((targetPath) => this.canReadPath(targetPath));
     const unresolvedLinks = Object.keys(
       this.app.metadataCache.unresolvedLinks[file.path] ?? {},
     );
@@ -498,8 +572,12 @@ export class VaultOperations {
     const index = backlinksIndex ?? this.getBacklinksIndex();
     // Copied rather than handed out: the cached index outlives the response
     // built from it, so one caller mutating what it was given would otherwise
-    // reach every caller after it.
-    const backlinks = [...(index[file.path] ?? [])];
+    // reach every caller after it. Filtered by active policy so out-of-scope
+    // linking notes are never disclosed.
+    const rawBacklinks = index[file.path] ?? [];
+    const backlinks = getActivePolicy().isFullAccess()
+      ? [...rawBacklinks]
+      : rawBacklinks.filter((sourcePath) => this.canReadPath(sourcePath));
 
     return {
       tags: filteredTags,
@@ -517,6 +595,7 @@ export class VaultOperations {
 
   async renderFileToHtml(file: TFile, content?: string): Promise<string> {
     this.assertContained(file.path);
+    this.assertAccess("read", file.path);
     const markdown = content ?? (await this.app.vault.cachedRead(file));
     const el = activeDocument.createElement("div");
     const component = new Component();
@@ -623,6 +702,14 @@ export class VaultOperations {
     const normalizedPath = dirPath.endsWith("/")
       ? dirPath.slice(0, -1)
       : dirPath;
+    const policy = getActivePolicy();
+    if (!policy.isFullAccess() && !policy.canListDirectory(normalizedPath)) {
+      throw new AccessDeniedError(
+        `Directory '${normalizedPath || "/"}' is outside this credential's 'read' scope.`,
+        "read",
+        normalizedPath,
+      );
+    }
     const prefix = normalizedPath ? normalizedPath + "/" : "";
     const files = [
       ...new Set(
@@ -630,6 +717,7 @@ export class VaultOperations {
           .getFiles()
           .map((e) => e.path)
           .filter((filename) => filename.startsWith(prefix))
+          .filter((filename) => policy.isFullAccess() || this.canReadPath(filename))
           .map((filename) => {
             const subPath = filename.slice(prefix.length);
             if (subPath.indexOf("/") > -1) {
@@ -645,6 +733,7 @@ export class VaultOperations {
 
   async readFileContent(filePath: string): Promise<string> {
     this.assertContained(filePath);
+    this.assertAccess("read", filePath);
     const file = this.app.vault.getAbstractFileByPath(filePath);
     if (!(file instanceof TFile)) {
       throw new Error(`File not found: ${filePath}`);
@@ -658,6 +747,7 @@ export class VaultOperations {
   // "does this file exist" answer is the same one `vault_read` gives.
   async readBinaryFileContent(filePath: string): Promise<ArrayBuffer> {
     this.assertContained(filePath);
+    this.assertAccess("read", filePath);
     const file = this.app.vault.getAbstractFileByPath(filePath);
     if (!(file instanceof TFile)) {
       throw new Error(`File not found: ${filePath}`);
@@ -746,6 +836,7 @@ export class VaultOperations {
     preconditions?: WritePreconditions,
   ): Promise<string> {
     this.assertContained(filePath);
+    this.assertAccess("write", filePath);
     return this.withPathLocks([filePath], async () => {
       await this.enforcePreconditions(filePath, preconditions);
       try {
@@ -780,6 +871,7 @@ export class VaultOperations {
     preconditions?: WritePreconditions,
   ): Promise<string> {
     this.assertContained(filePath);
+    this.assertAccess("append", filePath);
     return this.withPathLocks([filePath], async () => {
       await this.enforcePreconditions(filePath, preconditions);
       try {
@@ -809,6 +901,7 @@ export class VaultOperations {
     preconditions?: WritePreconditions,
   ): Promise<void> {
     this.assertEntryContained(filePath);
+    this.assertAccess(permanent ? "delete:permanent" : "delete", filePath);
     return this.withPathLocks([filePath], async () => {
       await this.enforcePreconditions(filePath, preconditions);
       return this.deleteUnlocked(filePath, permanent);
@@ -845,6 +938,10 @@ export class VaultOperations {
   ): Promise<string> {
     this.assertEntryContained(sourcePath, "Source path");
     this.assertEntryContained(destinationPath, "Destination path");
+    this.assertAccess("move", sourcePath, "Source path");
+    this.assertAccess("read", sourcePath, "Source path");
+    this.assertAccess("write", sourcePath, "Source path");
+    this.assertAccess("write", destinationPath, "Destination path");
     if (!destinationPath) {
       throw new Error("Destination path must not be empty.");
     }
@@ -903,6 +1000,8 @@ export class VaultOperations {
   ): Promise<string> {
     this.assertEntryContained(sourcePath, "Source path");
     this.assertEntryContained(destinationPath, "Destination path");
+    this.assertAccess("read", sourcePath, "Source path");
+    this.assertAccess("write", destinationPath, "Destination path");
     if (!destinationPath) {
       throw new Error("Destination path must not be empty.");
     }
@@ -969,6 +1068,7 @@ export class VaultOperations {
     preconditions?: WritePreconditions,
   ): Promise<string> {
     this.assertContained(filePath);
+    this.assertAccess("write", filePath);
     return this.withPathLocks([filePath], async () => {
       await this.enforcePreconditions(filePath, preconditions);
       return this.patchFileSectionUnlocked(
@@ -1035,6 +1135,7 @@ export class VaultOperations {
     preconditions?: WritePreconditions,
   ): Promise<PatchResult> {
     this.assertContained(filePath);
+    this.assertAccess("write", filePath);
     return this.withPathLocks([filePath], async () => {
       await this.enforcePreconditions(filePath, preconditions);
       const file = this.app.vault.getAbstractFileByPath(filePath);

@@ -110,9 +110,24 @@ describe("loadConfig", () => {
     [{ ENABLE_INSECURE_SERVER: "true", INSECURE_PORT: "27124" }, "must differ"],
     [{ TLS_CERT_FILE: "/cert.pem" }, "TLS_CERT_FILE and TLS_KEY_FILE together"],
     [{ ALLOWED_CLIENT_NETWORKS: "nonsense" }, "is not an IP address or network"],
+    [{ API_KEY: "a", API_KEY_FILE: "/tmp/key" }, "Set API_KEY or API_KEY_FILE, not both"],
+    [{ PUBLIC_URL: "ftp://notes.example.com" }, "PUBLIC_URL must start with http:// or https://"],
   ])("refuses %j", (env, message) => {
     expect(() => loadConfig({ VAULT_PATH: vault, ...env })).toThrow(ConfigError);
     expect(() => loadConfig({ VAULT_PATH: vault, ...env })).toThrow(message);
+  });
+
+  test("reads API_KEY_FILE and trims trailing slash on PUBLIC_URL", () => {
+    const keyFile = path.join(vault, "secret.key");
+    fs.writeFileSync(keyFile, "  secret-from-file\n");
+    const cfg = loadConfig({
+      VAULT_PATH: vault,
+      API_KEY_FILE: keyFile,
+      PUBLIC_URL: "https://notes.example.com///",
+    });
+    expect(cfg.settings.apiKey).toBe("secret-from-file");
+    expect(cfg.apiKeyFromEnvironment).toBe(true);
+    expect(cfg.publicUrl).toBe("https://notes.example.com");
   });
 });
 

@@ -1,7 +1,9 @@
 /** A stand-in for Obsidian's `FileManager`: moves that keep links working,
  *  and deletion that follows the vault's trash preference. */
 
-import { posix } from "path";
+import fs from "fs";
+import path, { posix } from "path";
+import { getActivePolicy } from "../../accessControl";
 import { TAbstractFile, TFile, TFolder } from "./files";
 import type { LinkReference } from "./parse";
 import type { Vault } from "./vault";
@@ -45,6 +47,9 @@ export class FileManager {
    *  that pointed into it so it points at the new location. A link whose text
    *  changed on disk between the move and the rewrite is left as it is. */
   async renameFile(file: TAbstractFile, newPath: string): Promise<void> {
+    // Capture the active access policy synchronously before awaiting any
+    // vault queue promises so out-of-scope notes are never rewritten.
+    const activePolicy = getActivePolicy();
     const pending = this.options.updateLinks ? this.linksInto(file) : [];
     await this.vault.rename(file, newPath);
     if (pending.length === 0) return;
@@ -55,7 +60,29 @@ export class FileManager {
       list.push(rewrite);
       bySource.set(rewrite.source, list);
     }
+    let baseReal: string | undefined;
+    try {
+      baseReal = fs.realpathSync(this.vault.adapter.getBasePath());
+    } catch {
+      baseReal = undefined;
+    }
     for (const [source, rewrites] of bySource) {
+      // Never rewrite links inside notes outside the caller's writable scope,
+      // including symlinks inside scope whose target sits outside scope.
+      let realVaultPath: string | null | undefined;
+      if (baseReal !== undefined) {
+        try {
+          const resolved = fs.realpathSync(this.vault.adapter.getFullPath(source.path));
+          const rel = path.relative(baseReal, resolved);
+          realVaultPath =
+            rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)
+              ? null
+              : rel.replace(/\\/g, "/");
+        } catch {
+          realVaultPath = undefined;
+        }
+      }
+      if (!activePolicy.can("write", source.path, realVaultPath)) continue;
       // The source may itself have moved; the TFile carries its current path.
       if (!this.vault.getFileByPath(source.path)) continue;
       let content: string;

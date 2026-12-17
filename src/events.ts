@@ -9,6 +9,7 @@ import WildcardRegexp from "glob-to-regexp";
 import { FileMetadataObject } from "./types";
 import { VaultOperations } from "./vaultOperations";
 import { UrlSigner, buildEventStreamUrl, eventStreamResource } from "./signedUrls";
+import type { AccessPolicy } from "./accessControl";
 
 /**
  * Event streams: a Server-Sent Events feed of a single Obsidian event, filtered by a
@@ -245,6 +246,15 @@ export interface Subscription {
    */
   exp: number;
   sessions: Set<Session>;
+  principalId?: string;
+  isActive?: () => boolean;
+  filterEvent?: (payload: Record<string, unknown>) => Record<string, unknown> | null;
+}
+
+export interface EventSubscriptionPolicy {
+  principalId?: string;
+  isActive?: () => boolean;
+  filterEvent?: (payload: Record<string, unknown>) => Record<string, unknown> | null;
 }
 
 /** Something whose events can be listened to by name, like Obsidian's `Events`. */
@@ -423,10 +433,13 @@ export class EventStreams {
     ttlSeconds: number,
     baseUrl: string,
     signer: UrlSigner | null,
+    policyOptions?: EventSubscriptionPolicy,
   ): EventListenerGrant {
-    const subscription = this.subscribe(emitter, event, filter, ttlSeconds);
+    const subscription = this.subscribe(emitter, event, filter, ttlSeconds, policyOptions);
     const resource = eventStreamResource(emitter, event, subscription.id);
-    const params = signer ? signer.signEventStream(resource, subscription.exp) : null;
+    const params = signer
+      ? signer.signEventStream(resource, subscription.exp, policyOptions?.principalId)
+      : null;
     return {
       id: subscription.id,
       emitter,
@@ -443,6 +456,7 @@ export class EventStreams {
     event: string,
     filter: unknown,
     ttlSeconds: number,
+    policyOptions?: EventSubscriptionPolicy,
   ): Subscription {
     if (!this.isStreamable(emitter, event)) {
       throw new UnknownEventError(`${emitter}/${event} cannot be streamed.`);
@@ -473,6 +487,9 @@ export class EventStreams {
       includeContent: readsContent(filter),
       exp: this.nowSeconds() + ttlSeconds,
       sessions: new Set(),
+      principalId: policyOptions?.principalId,
+      isActive: policyOptions?.isActive,
+      filterEvent: policyOptions?.filterEvent,
     };
     this.subscriptions.set(subscription.id, subscription);
     return subscription;
@@ -488,11 +505,24 @@ export class EventStreams {
       !subscription ||
       subscription.emitter !== emitter ||
       subscription.event !== event ||
-      subscription.exp < this.nowSeconds()
+      subscription.exp < this.nowSeconds() ||
+      (subscription.isActive && !subscription.isActive())
     ) {
       return null;
     }
     return subscription;
+  }
+
+  /** Close every active stream and drop every subscription belonging to `principalId`. */
+  revokePrincipal(principalId: string): void {
+    for (const [id, subscription] of this.subscriptions) {
+      if (subscription.principalId !== principalId) continue;
+      for (const session of subscription.sessions) {
+        this.responses.get(session)?.end();
+      }
+      this.subscriptions.delete(id);
+      this.detachIfUnused(subscription.emitter, subscription.event);
+    }
   }
 
   private nowSeconds(): number {
@@ -663,7 +693,19 @@ export class EventStreams {
     const id = `${this.epoch}-${++this.counter}`;
 
     for (const subscription of listening) {
-      const payload = subscription.includeContent ? payloads.full : payloads.withoutContent;
+      if (subscription.isActive && !subscription.isActive()) {
+        for (const session of subscription.sessions) {
+          this.responses.get(session)?.end();
+        }
+        this.subscriptions.delete(subscription.id);
+        this.detachIfUnused(subscription.emitter, subscription.event);
+        continue;
+      }
+      const rawPayload = subscription.includeContent ? payloads.full : payloads.withoutContent;
+      const payload = subscription.filterEvent
+        ? subscription.filterEvent(rawPayload)
+        : rawPayload;
+      if (!payload) continue;
       if (!this.matches(subscription, payload)) continue;
       for (const session of subscription.sessions) {
         if (session.isConnected) session.push(payload, event, id);
@@ -739,4 +781,49 @@ export function stripContent(event: StreamedEvent): StreamedEvent {
   const file: StreamedNote = { ...event.file };
   delete file.content;
   return { ...event, file };
+}
+
+/**
+ * Build a per-subscription event scrubber for a scoped AccessPolicy:
+ * - drops events whose path is outside `events` + `read` scope
+ * - scrubs `oldPath` on `rename` if the old path was outside readable scope
+ * - filters `file.backlinks` and `file.links` to readable paths only
+ */
+export function createEventPolicyFilter(
+  policy: AccessPolicy,
+  canReadPath: (filePath: string) => boolean,
+): (payload: Record<string, unknown>) => Record<string, unknown> | null {
+  if (policy.isFullAccess()) {
+    return (payload) => payload;
+  }
+  return (payload) => {
+    const rawPath = payload.path;
+    if (typeof rawPath === "string" && rawPath.length > 0) {
+      if (!policy.can("events", rawPath) || !canReadPath(rawPath)) {
+        return null;
+      }
+    } else if (!policy.canAny("events")) {
+      return null;
+    }
+
+    const copy: Record<string, unknown> = { ...payload };
+    if (typeof copy.oldPath === "string" && !canReadPath(copy.oldPath)) {
+      delete copy.oldPath;
+    }
+    if (copy.file && typeof copy.file === "object") {
+      const file = { ...(copy.file as Record<string, unknown>) };
+      if (Array.isArray(file.backlinks)) {
+        file.backlinks = file.backlinks.filter(
+          (p): p is string => typeof p === "string" && canReadPath(p),
+        );
+      }
+      if (Array.isArray(file.links)) {
+        file.links = file.links.filter(
+          (p): p is string => typeof p === "string" && canReadPath(p),
+        );
+      }
+      copy.file = file;
+    }
+    return copy;
+  };
 }

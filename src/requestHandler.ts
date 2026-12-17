@@ -111,7 +111,16 @@ import {
   InvalidEventFilterError,
   TooManyStreamsError,
   TooManySubscriptionsError,
+  createEventPolicyFilter,
 } from "./events";
+import {
+  AccessDeniedError,
+  getActivePolicy,
+  getActivePrincipal,
+  runWithPrincipal,
+  type AccessControl,
+  type AuthenticatedPrincipal,
+} from "./accessControl";
 
 // Import openapi.yaml as a string
 import openapiYaml from "../docs/openapi.yaml";
@@ -127,6 +136,9 @@ interface RequestState {
   signedUrl?: boolean;
   /** The signer's verdict on this request, computed once; `null` when it carries no signature. */
   signedUrlVerdict?: SignatureVerdict | null;
+  /** Resolved authenticated principal when AccessControl is configured. */
+  principal?: AuthenticatedPrincipal | null;
+  principalResolved?: boolean;
 }
 /**
  * Blank the credential-bearing parts of a URL for logging.
@@ -249,6 +261,9 @@ export default class RequestHandler {
   // The spec served at /openapi.yaml, /openapi.json, and the MCP openapi-spec resource:
   // the host's compiled spec plus whatever registered extensions have described.
   readonly openApiSpec: OpenApiSpec;
+  readonly accessControl: AccessControl | null;
+  private readonly getPublicUrl?: (req: express.Request) => string;
+  private unsubscribeRevocations: (() => void) | null = null;
 
   constructor(
     app: App,
@@ -259,6 +274,12 @@ export default class RequestHandler {
       /** Scales images for MCP `image` blocks. Defaults to the renderer's canvas
        *  when there is one; a host without a canvas supplies its own. */
       imageScaler?: ImageScaler | null;
+      /** Optional granular access control (SQLite tokens + federated JWTs). */
+      accessControl?: AccessControl;
+      /** Optional external router mounted at `/admin` (standalone token management). */
+      adminRouter?: express.Router;
+      /** Optional resolver for the server's public base URL (for RFC 9728 metadata). */
+      getPublicUrl?: (req: express.Request) => string;
     } = {},
   ) {
     this.app = app;
@@ -267,6 +288,9 @@ export default class RequestHandler {
     this.settings = settings;
     this.urlSigner = urlSigner;
     this.openApiSpec = new OpenApiSpec(openapiYaml);
+    this.accessControl = options.accessControl ?? null;
+    this.adminRouter = options.adminRouter ?? null;
+    this.getPublicUrl = options.getPublicUrl;
 
     this.apiExtensionRouter = express.Router();
     this.publicApiExtensionRouter = express.Router();
@@ -277,14 +301,24 @@ export default class RequestHandler {
       signer: this.urlSigner,
       events: this.events,
       openApiSpec: this.openApiSpec,
+      accessControl: this.accessControl ?? undefined,
       ...(options.imageScaler !== undefined ? { imageScaler: options.imageScaler } : {}),
       // Not called until a client reads the resource, by which time this handler is
       // fully constructed.
       serverStatus: () => this.serverStatus(true),
     });
 
+    if (this.accessControl?.onPrincipalRevoked) {
+      this.unsubscribeRevocations = this.accessControl.onPrincipalRevoked((principalId) => {
+        this.mcpHandler.revokePrincipal(principalId);
+        this.events.revokePrincipal(principalId);
+      });
+    }
+
     this.api.set("json spaces", 2);
   }
+
+  private readonly adminRouter: express.Router | null;
 
   registerApiExtension(manifest: PluginManifest): LocalRestApiPublicApi {
     const existing = this.apiExtensions.get(manifest.id);
@@ -331,9 +365,41 @@ export default class RequestHandler {
     return req.get(this.settings.authorizationHeaderName ?? "Authorization");
   }
 
-  requestIsAuthenticated(req: express.Request): boolean {
+  /** Resolve the request's bearer token once via AccessControl (when configured). */
+  private resolvePrincipalMiddleware: express.RequestHandler = (req, _res, next) => {
+    if (!this.accessControl) {
+      next();
+      return;
+    }
+    const state = res_locals(req);
+    if (state.principalResolved) {
+      next();
+      return;
+    }
     const presented = this.authorizationHeader(req);
-    if (presented === undefined) return false;
+    if (!presented || !presented.startsWith("Bearer ")) {
+      state.principal = null;
+      state.principalResolved = true;
+      next();
+      return;
+    }
+    const rawToken = presented.slice("Bearer ".length);
+    this.accessControl
+      .authenticate(rawToken)
+      .then((principal) => {
+        state.principal = principal;
+        state.principalResolved = true;
+        next();
+      })
+      .catch(next);
+  };
+
+  requestIsAuthenticated(req: express.Request): boolean {
+    if (this.accessControl) {
+      return Boolean(res_locals(req).principal);
+    }
+    const presented = this.authorizationHeader(req);
+    if (presented === undefined || !this.settings.apiKey) return false;
     // Constant-time: `===` would let response timing reveal how much of a
     // guessed key was right. Whether a header was sent at all is not secret.
     return constantTimeEquals(presented, `Bearer ${this.settings.apiKey}`);
@@ -360,7 +426,7 @@ export default class RequestHandler {
   }
 
   private computeSignedUrlVerdict(req: express.Request): SignatureVerdict | null {
-    const { sig, exp, n } = req.query;
+    const { sig, exp, n, pid } = req.query;
     // `sig` and `exp` together are what makes this *look* like a signed request; without
     // them it is an ordinary one and falls through to API-key auth, so the absence of
     // either returns null rather than a rejection. A missing or malformed `n` is a
@@ -368,6 +434,7 @@ export default class RequestHandler {
     // to `verify`, which rejects it as invalid along with every other bad signature.
     if (typeof sig !== "string" || typeof exp !== "string") return null;
     const nonce = typeof n === "string" ? n : "";
+    const principalId = typeof pid === "string" ? pid : undefined;
     if (!this.settings.enableSignedUrls) return "invalid";
     // An event stream's URL is signed over its whole path; the subscription it names
     // carries the filter, so nothing else about the request needs covering.
@@ -375,12 +442,22 @@ export default class RequestHandler {
     if (stream) {
       if (req.method !== "GET") return "invalid";
       const [, emitter, event, id] = stream;
-      return this.urlSigner.verifyEventStream(
+      const verdict = this.urlSigner.verifyEventStream(
         eventStreamResource(emitter, event, id),
         exp,
         sig,
         nonce,
+        principalId,
       );
+      if (
+        verdict === "ok" &&
+        principalId !== undefined &&
+        this.accessControl &&
+        !this.accessControl.isPrincipalActive(principalId)
+      ) {
+        return "invalid";
+      }
+      return verdict;
     }
     if (!isSignableMethod(req.method) || !req.path.startsWith("/vault/")) return "invalid";
     let decoded: string;
@@ -406,7 +483,16 @@ export default class RequestHandler {
     // backslash is refused instead: no legitimate link needs one, because `sign`
     // normalized the separator away before signing.
     if (decoded.includes("\\")) return "invalid";
-    return this.urlSigner.verify(req.method, decoded, exp, sig, nonce);
+    const verdict = this.urlSigner.verify(req.method, decoded, exp, sig, nonce, principalId);
+    if (
+      verdict === "ok" &&
+      principalId !== undefined &&
+      this.accessControl &&
+      !this.accessControl.isPrincipalActive(principalId)
+    ) {
+      return "invalid";
+    }
+    return verdict;
   }
 
   /** True when the request was authenticated by a signed URL rather than the API key. */
@@ -446,12 +532,28 @@ export default class RequestHandler {
    * reload leaves nothing behind; the handler is not reusable after.
    */
   dispose(): void {
+    this.unsubscribeRevocations?.();
+    this.unsubscribeRevocations = null;
     this.mcpHandler.close();
     this.operations.dispose();
     this.events.dispose();
     this.metadataCacheObserver.dispose();
     this.authenticationFailureStore?.shutdown();
     this.authenticationFailureStore = null;
+  }
+
+  private setWwwAuthenticateIfFederated(req: express.Request, res: express.Response): void {
+    if (!this.accessControl?.protectedResourceMetadata) return;
+    let baseUrl: string;
+    try {
+      baseUrl = this.getPublicUrl ? this.getPublicUrl(req) : requestBaseUrl(req);
+    } catch {
+      return;
+    }
+    const meta = this.accessControl.protectedResourceMetadata(baseUrl);
+    if (!meta) return;
+    const metaUrl = `${baseUrl.replace(/\/+$/, "")}/.well-known/oauth-protected-resource`;
+    res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${metaUrl}"`);
   }
 
   async authenticationMiddleware(
@@ -464,6 +566,7 @@ export default class RequestHandler {
       `/${CERT_NAME}`,
       "/openapi.yaml",
       "/openapi.json",
+      "/.well-known/oauth-protected-resource",
     ];
 
     if (authenticationExemptRoutes.includes(req.path) || this.requestIsAuthenticated(req)) {
@@ -515,6 +618,7 @@ export default class RequestHandler {
       return;
     }
 
+    this.setWwwAuthenticateIfFederated(req, res);
     this.returnCannedResponse(res, {
       errorCode: ErrorCode.ApiKeyAuthorizationRequired,
     });
@@ -606,6 +710,7 @@ export default class RequestHandler {
       ? getCertificateStandardsIssue(certificate)
       : null;
 
+    const activePrincipal = authenticated ? getActivePrincipal() : undefined;
     return {
       status: "OK",
       manifest: this.manifest,
@@ -615,6 +720,16 @@ export default class RequestHandler {
       },
       service: "Obsidian Local REST API",
       authenticated,
+      principal:
+        activePrincipal && activePrincipal.kind !== "legacy"
+          ? {
+            id: activePrincipal.id,
+            name: activePrincipal.name,
+            kind: activePrincipal.kind,
+            scope: activePrincipal.policy.describe(),
+            expiresAt: activePrincipal.expiresAt ?? null,
+          }
+          : undefined,
       certificateInfo:
         authenticated && certificate
           ? {
@@ -694,7 +809,11 @@ export default class RequestHandler {
    *  `errorHandler`, which answers it with the policy's own status and error
    *  code. Called first in any catch that would otherwise swallow it. */
   private rethrowIfRefused(error: unknown): void {
-    if (error instanceof PathTraversalError || error instanceof ConfigDirAccessError) {
+    if (
+      error instanceof PathTraversalError ||
+      error instanceof ConfigDirAccessError ||
+      error instanceof AccessDeniedError
+    ) {
       throw error;
     }
   }
@@ -780,6 +899,22 @@ export default class RequestHandler {
           : wholeFilePath;
 
     // Step 2: Exact file match (fast path)
+    // Fail closed before statting out-of-scope paths so GET cannot be used as
+    // a 403-vs-404 file-existence oracle outside the credential's read scope.
+    const activePolicy = getActivePolicy();
+    if (
+      normalizedPath !== null &&
+      !activePolicy.isFullAccess() &&
+      !activePolicy.can("read", normalizedPath) &&
+      !activePolicy.canListDirectory(normalizedPath)
+    ) {
+      throw new AccessDeniedError(
+        `Path '${normalizedPath || "/"}' is outside this credential's 'read' scope.`,
+        "read",
+        normalizedPath,
+      );
+    }
+
     let filePath = normalizedPath ?? "";
     let urlTargetType: string | undefined;
     let urlTarget: string | undefined;
@@ -796,7 +931,11 @@ export default class RequestHandler {
         // read as "no match" and fall through to a listing or a 404. Everything
         // else here is ENOTDIR — a path segment is a file, not a directory — which
         // is a genuine no-match.
-        if (e instanceof PathTraversalError || e instanceof ConfigDirAccessError) {
+        if (
+          e instanceof PathTraversalError ||
+          e instanceof ConfigDirAccessError ||
+          e instanceof AccessDeniedError
+        ) {
           throw e;
         }
       }
@@ -2238,6 +2377,7 @@ export default class RequestHandler {
       res.set("Content-Location", encodeVaultPath(actualPath));
       this.returnCannedResponse(res, { statusCode: 204 });
     } catch (error) {
+      this.rethrowIfRefused(error);
       if (error instanceof PreconditionFailedError) {
         this.returnPreconditionFailed(res, error);
       } else if (error instanceof FileNotFoundError) {
@@ -2344,6 +2484,7 @@ export default class RequestHandler {
       res.set("Content-Location", encodeVaultPath(actualPath));
       this.returnCannedResponse(res, { statusCode: 204 });
     } catch (error) {
+      this.rethrowIfRefused(error);
       if (error instanceof PreconditionFailedError) {
         this.returnPreconditionFailed(res, error);
       } else if (error instanceof FileNotFoundError) {
@@ -2379,6 +2520,9 @@ export default class RequestHandler {
   }
 
   async tagsGet(_req: express.Request, res: express.Response): Promise<void> {
+    if (!getActivePolicy().canAny("read")) {
+      throw new AccessDeniedError("This credential does not have 'read' access.", "read");
+    }
     res.json({ tags: this.operations.getAllTags() });
   }
 
@@ -2386,6 +2530,9 @@ export default class RequestHandler {
     req: express.Request,
     res: express.Response,
   ): Promise<void> {
+    if (!getActivePolicy().canAny("read")) {
+      throw new AccessDeniedError("This credential does not have 'read' access.", "read");
+    }
     const query: string = req.query.query as string;
     if (!(typeof query === "string")) {
       return this.returnCannedResponse(res, {
@@ -2445,6 +2592,9 @@ export default class RequestHandler {
     req: express.Request,
     res: express.Response,
   ): Promise<void> {
+    if (!getActivePolicy().canAny("read")) {
+      throw new AccessDeniedError("This credential does not have 'read' access.", "read");
+    }
     const handlers: Record<string, () => Promise<SearchJsonResponseItem[]>> = {
       [ContentTypes.jsonLogic]: async () => {
         return this.operations.searchJsonLogic(req.body);
@@ -2527,6 +2677,24 @@ export default class RequestHandler {
     res: express.Response,
     next: express.NextFunction,
   ): Promise<void> {
+    if (err instanceof AccessDeniedError) {
+      if (this.settings.enableVerboseLogging) {
+        console.debug(`[REST API] Access denied: ${err.message}`);
+      }
+      const principal = getActivePrincipal();
+      this.accessControl?.recordAudit?.({
+        principalId: principal?.id,
+        principalKind: principal?.kind,
+        action: "auth.denied",
+        target: err.targetPath,
+        detail: `${err.capability}: ${err.message}`,
+      });
+      this.returnCannedResponse(res, {
+        errorCode: ErrorCode.InsufficientScope,
+        message: err.message,
+      });
+      return;
+    }
     if (err.stack) {
       console.error(err.stack);
     } else {
@@ -2585,6 +2753,13 @@ export default class RequestHandler {
    * JSONLogic filter; the response names the stream to open.
    */
   async eventsSubscribePost(req: express.Request, res: express.Response): Promise<void> {
+    const activePolicy = getActivePolicy();
+    if (!activePolicy.canAny("events")) {
+      throw new AccessDeniedError(
+        "This credential does not have the 'events' capability.",
+        "events",
+      );
+    }
     const { emitter, event } = req.params;
     if (!this.events.isStreamable(emitter, event)) {
       this.returnEventError(res, ErrorCode.UnknownEvent);
@@ -2616,9 +2791,18 @@ export default class RequestHandler {
     }
 
     const rawTtl = typeof req.query.ttl === "string" ? Number(req.query.ttl) : undefined;
-    const ttlSeconds = clampSignedUrlTtl(rawTtl ?? this.settings.signedUrlTtlSeconds);
+    let ttlSeconds = clampSignedUrlTtl(rawTtl ?? this.settings.signedUrlTtlSeconds);
+    const activePrincipal = getActivePrincipal();
+    if (activePrincipal?.expiresAt !== undefined) {
+      const remaining = Math.floor(activePrincipal.expiresAt - Date.now() / 1000);
+      if (remaining <= 0) {
+        throw new AccessDeniedError("This credential has expired.", "events");
+      }
+      ttlSeconds = Math.min(ttlSeconds, remaining);
+    }
 
     try {
+      const accessControl = this.accessControl;
       const grant = this.events.createListener(
         emitter,
         event,
@@ -2626,6 +2810,21 @@ export default class RequestHandler {
         ttlSeconds,
         requestBaseUrl(req),
         this.settings.enableSignedUrls ? this.urlSigner : null,
+        activePrincipal && activePrincipal.kind !== "legacy"
+          ? {
+              principalId: activePrincipal.id,
+              isActive: accessControl
+                ? () =>
+                    accessControl.isPrincipalActive(
+                      activePrincipal.id,
+                      activePrincipal.expiresAt,
+                    )
+                : undefined,
+              filterEvent: createEventPolicyFilter(activePolicy, (p) =>
+                this.operations.canReadPath(p),
+              ),
+            }
+          : undefined,
       );
       res.status(201).json(grant);
     } catch (e) {
@@ -2659,6 +2858,16 @@ export default class RequestHandler {
       this.returnCannedResponse(res, { errorCode: ErrorCode.EventSubscriptionNotFound });
       return;
     }
+    if (
+      !this.requestIsSigned(req) &&
+      subscription.principalId &&
+      getActivePrincipal()?.id !== subscription.principalId
+    ) {
+      throw new AccessDeniedError(
+        "Event subscription belongs to a different credential.",
+        "events",
+      );
+    }
     try {
       await this.events.open(subscription, req, res);
     } catch (e) {
@@ -2677,8 +2886,26 @@ export default class RequestHandler {
     fn: (req: express.Request, res: express.Response) => Promise<void>,
   ): (req: express.Request, res: express.Response, next: express.NextFunction) => void {
     return (req, res, next) => {
-      fn(req, res).catch(next);
+      const principal = res_locals(req).principal ?? undefined;
+      runWithPrincipal(principal, () => fn(req, res)).catch(next);
     };
+  }
+
+  async protectedResourceMetadataGet(
+    req: express.Request,
+    res: express.Response,
+  ): Promise<void> {
+    if (!this.accessControl?.protectedResourceMetadata) {
+      this.returnCannedResponse(res, { statusCode: 404 });
+      return;
+    }
+    const baseUrl = this.getPublicUrl ? this.getPublicUrl(req) : requestBaseUrl(req);
+    const metadata = this.accessControl.protectedResourceMetadata(baseUrl);
+    if (!metadata) {
+      this.returnCannedResponse(res, { statusCode: 404 });
+      return;
+    }
+    res.status(200).json(metadata);
   }
 
   setupRouter() {
@@ -2735,11 +2962,29 @@ export default class RequestHandler {
 
     const mcpRouter = express.Router();
     mcpRouter.use(cors(corsOptions));
+    mcpRouter.use(this.resolvePrincipalMiddleware);
     mcpRouter.use(authenticationFailureLimiter);
     mcpRouter.use((req, res, next) => {
       if (!this.requestIsAuthenticated(req)) {
+        this.setWwwAuthenticateIfFederated(req, res);
         this.returnCannedResponse(res, {
           errorCode: ErrorCode.ApiKeyAuthorizationRequired,
+        });
+        return;
+      }
+      const principal = res_locals(req).principal;
+      if (
+        principal &&
+        !principal.policy.canAny("read") &&
+        !principal.policy.canAny("append") &&
+        !principal.policy.canAny("write") &&
+        !principal.policy.canAny("delete") &&
+        !principal.policy.canAny("move") &&
+        !principal.policy.canAny("events")
+      ) {
+        this.returnCannedResponse(res, {
+          errorCode: ErrorCode.InsufficientScope,
+          message: "This credential has no vault capabilities for /mcp/.",
         });
         return;
       }
@@ -2777,11 +3022,17 @@ export default class RequestHandler {
         .catch(next);
     });
     mcpRouter.all("/", (req, res, next) => {
-      this.mcpHandler.handleRequest(req, res).catch(next);
+      const principal = res_locals(req).principal ?? undefined;
+      runWithPrincipal(principal, () => this.mcpHandler.handleRequest(req, res)).catch(next);
     });
     this.api.use("/mcp", mcpRouter);
 
+    if (this.adminRouter) {
+      this.api.use("/admin", this.resolvePrincipalMiddleware, authenticationFailureLimiter, this.adminRouter);
+    }
+
     this.api.use(this.publicApiExtensionRouter);
+    this.api.use(this.resolvePrincipalMiddleware);
     this.api.use(authenticationFailureLimiter);
     this.api.use(this.authenticationMiddleware.bind(this));
 
@@ -2890,6 +3141,7 @@ export default class RequestHandler {
       .get(this.handle((rq, rs) => this.eventsStreamGet(rq, rs)));
     this.api.route("/search/simple/").post(this.handle((rq, rs) => this.searchSimplePost(rq, rs)));
 
+    this.api.get("/.well-known/oauth-protected-resource", this.handle((rq, rs) => this.protectedResourceMetadataGet(rq, rs)));
     this.api.get(`/${CERT_NAME}`, this.handle((rq, rs) => this.certificateGet(rq, rs)));
     this.api.get("/openapi.yaml", this.handle((rq, rs) => this.openapiYamlGet(rq, rs)));
     this.api.get("/openapi.json", this.handle((rq, rs) => this.openapiJsonGet(rq, rs)));
