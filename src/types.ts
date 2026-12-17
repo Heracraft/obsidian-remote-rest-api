@@ -29,6 +29,7 @@ export enum ErrorCode {
   ApiKeyAuthorizationRequired = 40101,
   SignedUrlIsWholeFileOnly = 40102,
   ConfigDirAccessNotAllowed = 40321,
+  InsufficientScope = 40323,
   UnknownEvent = 40460,
   EventSubscriptionNotFound = 40461,
   RequestMethodValidOnlyForFiles = 40510,

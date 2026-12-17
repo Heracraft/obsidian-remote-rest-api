@@ -90,6 +90,8 @@ export interface SignedUrlParams {
   exp: number;
   /** Random per-link salt. See `sign` for why the signature is not a pure function. */
   nonce: string;
+  /** Optional principal id bound into the signature so revocation invalidates the link. */
+  principalId?: string;
 }
 
 export class UrlSigner {
@@ -119,9 +121,14 @@ export class UrlSigner {
     resource: string,
     exp: number,
     nonce: string,
+    principalId?: string,
   ): string {
+    const material =
+      principalId !== undefined
+        ? `${method}\n${resource}\n${exp}\n${nonce}\n${principalId}`
+        : `${method}\n${resource}\n${exp}\n${nonce}`;
     return createHmac("sha256", this.secret)
-      .update(`${method}\n${resource}\n${exp}\n${nonce}`)
+      .update(material)
       .digest("hex");
   }
 
@@ -129,7 +136,12 @@ export class UrlSigner {
    * Sign a request for a file. `path` is normalized here; a path that cannot name a
    * file throws, since a signature for it could never verify.
    */
-  sign(method: SignableMethod, path: string, ttlSeconds: number): SignedUrlParams {
+  sign(
+    method: SignableMethod,
+    path: string,
+    ttlSeconds: number,
+    principalId?: string,
+  ): SignedUrlParams {
     const normalized = normalizeVaultFilePath(path);
     if (normalized === null) {
       throw new Error(`Cannot sign a URL for "${path}": it does not name a file inside the vault.`);
@@ -145,19 +157,33 @@ export class UrlSigner {
     // This is not a secrecy fix: a deterministic HMAC leaks nothing, and forging one
     // still needs the secret. It buys uniqueness, so each mint is its own grant.
     const nonce = randomBytes(9).toString("base64url");
-    return { sig: this.digest(method, normalized, exp, nonce), exp, nonce };
+    return {
+      sig: this.digest(method, normalized, exp, nonce, principalId),
+      exp,
+      nonce,
+      ...(principalId !== undefined ? { principalId } : {}),
+    };
   }
 
   /**
    * Sign a GET of an event stream. The expiry is the subscription's own, passed in
    * rather than computed, so the link and the subscription it names expire together.
    */
-  signEventStream(resource: string, exp: number): SignedUrlParams {
+  signEventStream(
+    resource: string,
+    exp: number,
+    principalId?: string,
+  ): SignedUrlParams {
     if (!resource.startsWith("/events/")) {
       throw new Error(`Not an event-stream resource: ${resource}`);
     }
     const nonce = randomBytes(9).toString("base64url");
-    return { sig: this.digest("GET", resource, exp, nonce), exp, nonce };
+    return {
+      sig: this.digest("GET", resource, exp, nonce, principalId),
+      exp,
+      nonce,
+      ...(principalId !== undefined ? { principalId } : {}),
+    };
   }
 
   /** Check a signature against a GET of an event stream. */
@@ -166,9 +192,10 @@ export class UrlSigner {
     exp: string,
     sig: string,
     nonce: string,
+    principalId?: string,
   ): SignatureVerdict {
     if (!resource.startsWith("/events/")) return "invalid";
-    return this.verifyResource("GET", resource, exp, sig, nonce);
+    return this.verifyResource("GET", resource, exp, sig, nonce, principalId);
   }
 
   /**
@@ -182,11 +209,12 @@ export class UrlSigner {
     exp: string,
     sig: string,
     nonce: string,
+    principalId?: string,
   ): SignatureVerdict {
     if (!isSignableMethod(method)) return "invalid";
     const normalized = normalizeVaultFilePath(path);
     if (normalized === null) return "invalid";
-    return this.verifyResource(method, normalized, exp, sig, nonce);
+    return this.verifyResource(method, normalized, exp, sig, nonce, principalId);
   }
 
   private verifyResource(
@@ -195,13 +223,20 @@ export class UrlSigner {
     exp: string,
     sig: string,
     nonce: string,
+    principalId?: string,
   ): SignatureVerdict {
     if (!/^\d{1,12}$/.test(exp)) return "invalid";
     // Bound and charset-checked before it reaches the HMAC, so a hostile query string
     // cannot feed unbounded input through the digest on every request.
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(nonce)) return "invalid";
+    if (principalId !== undefined && !/^[A-Za-z0-9:._@-]{1,160}$/.test(principalId)) {
+      return "invalid";
+    }
     const expSeconds = Number(exp);
-    const expected = Buffer.from(this.digest(method, resource, expSeconds, nonce), "hex");
+    const expected = Buffer.from(
+      this.digest(method, resource, expSeconds, nonce, principalId),
+      "hex",
+    );
     if (!/^[0-9a-f]+$/i.test(sig) || sig.length !== expected.length * 2) return "invalid";
     if (!timingSafeEqual(expected, Buffer.from(sig, "hex"))) return "invalid";
     // Only a genuine signature gets to learn whether it is late: an attacker probing
@@ -292,11 +327,13 @@ export function buildEventStreamUrl(
 ): string {
   const url = `${baseUrl.replace(/\/+$/, "")}${resource}/`;
   if (!params) return url;
-  const query = new URLSearchParams({
+  const entries: Record<string, string> = {
     sig: params.sig,
     exp: String(params.exp),
     n: params.nonce,
-  });
+  };
+  if (params.principalId !== undefined) entries.pid = params.principalId;
+  const query = new URLSearchParams(entries);
   return `${url}?${query.toString()}`;
 }
 
@@ -312,11 +349,13 @@ export function buildSignedUrl(
   extraQuery: Record<string, string> = {},
 ): string {
   const encodedPath = normalizedPath.split("/").map(encodeURIComponent).join("/");
-  const query = new URLSearchParams({
+  const entries: Record<string, string> = {
     ...extraQuery,
     sig: params.sig,
     exp: String(params.exp),
     n: params.nonce,
-  });
+  };
+  if (params.principalId !== undefined) entries.pid = params.principalId;
+  const query = new URLSearchParams(entries);
   return `${baseUrl.replace(/\/+$/, "")}/vault/${encodedPath}?${query.toString()}`;
 }

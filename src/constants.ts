@@ -98,6 +98,8 @@ export const ERROR_CODE_MESSAGES: Record<ErrorCode, string> = {
     "Path traversal is not allowed. Paths must be relative, within the vault, and free of '..' segments, ':' and control characters.",
   [ErrorCode.ConfigDirAccessNotAllowed]:
     "Access to the Obsidian configuration directory is not allowed. Start the server with ENABLE_CONFIG_DIR_ACCESS=true to permit it.",
+  [ErrorCode.InsufficientScope]:
+    "The credential does not have permission for this operation or path.",
   [ErrorCode.DestinationAlreadyExists]:
     "Destination file already exists.",
   [ErrorCode.FileOperationFailed]:

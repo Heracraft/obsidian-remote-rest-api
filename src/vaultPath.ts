@@ -356,7 +356,7 @@ function memoisingOnDisk(onDisk: OnDiskAccess): OnDiskAccess {
     realpath: (absolutePath) => {
       const remembered = answers.get(absolutePath);
       if (remembered !== undefined) {
-        if (remembered instanceof Error) throw remembered;
+        if (typeof remembered !== "string") throw remembered;
         return remembered;
       }
       try {
@@ -365,9 +365,14 @@ function memoisingOnDisk(onDisk: OnDiskAccess): OnDiskAccess {
         return answer;
       } catch (error) {
         // The error itself is remembered, code and all, so a later caller
-        // classifies the failure exactly as the first one did.
-        const failure = error instanceof Error ? error : new Error(String(error));
-        answers.set(absolutePath, failure);
+        // classifies the failure exactly as the first one did. Keep native
+        // cross-realm errors (e.g. fs errors inside a VM context) intact so
+        // their `.code` property is not stripped.
+        const failure: unknown =
+          error instanceof Error || (typeof error === "object" && error !== null && "code" in error)
+            ? error
+            : new Error(String(error));
+        answers.set(absolutePath, failure as Error);
         throw failure;
       }
     },
