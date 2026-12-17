@@ -49,6 +49,7 @@ import {
   SearchJsonResponseItem,
 } from "./types";
 import {
+  constantTimeEquals,
 } from "./utils";
 import {
   formatEntityTag,
@@ -331,7 +332,11 @@ export default class RequestHandler {
   }
 
   requestIsAuthenticated(req: express.Request): boolean {
-    return this.authorizationHeader(req) === `Bearer ${this.settings.apiKey}`;
+    const presented = this.authorizationHeader(req);
+    if (presented === undefined) return false;
+    // Constant-time: `===` would let response timing reveal how much of a
+    // guessed key was right. Whether a header was sent at all is not secret.
+    return constantTimeEquals(presented, `Bearer ${this.settings.apiKey}`);
   }
 
   /**
@@ -656,8 +661,8 @@ export default class RequestHandler {
       this.returnCannedResponse(res, { errorCode: ErrorCode.PathTraversalNotAllowed });
       return null;
     }
-    // Traversal guard: resolve the decoded path against the vault root and reject
-    // anything that escapes it. Applied to the joined form so an encoded
+    // Traversal guard: refuse a ".." segment, an absolute path, and anything else
+    // that could leave the vault. Applied to the joined form so an encoded
     // `..%2F..%2F…` — which arrives as a single segment — is still caught after
     // decoding. See ./vaultPath for the containment rule itself.
     if (!vaultPathIsContained(segments.join("/"))) {
