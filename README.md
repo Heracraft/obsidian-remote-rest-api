@@ -117,6 +117,8 @@ To drop `-k`, download the server's certificate authority from `https://<host>:2
 
 Plain HTTP is on port 27123 with `ENABLE_INSECURE_SERVER=true`. Use it behind a reverse proxy that handles TLS, or inside a VPN.
 
+Ports are a per-vault setting, and every vault starts out on the same defaults (27124 for HTTPS, 27123 for HTTP), so enabling the plugin in a second vault that is open at the same time leaves that vault's server unable to start. When a server cannot bind its port, the plugin says so in a notice naming the port and the reason, and logs the error to the developer console. If you miss the notice, **Settings → Local REST API → Server status** shows the same reason next to the affected server and updates when you change its port. Choose a different port in one of the vaults. The plugin never changes a port on its own, since tools integrating with this API may expect the default.
+
 ### MCP clients
 
 The MCP server runs at `https://<host>:27124/mcp/` (or `http://<host>:27123/mcp/` with the HTTP listener on) and requires your API key as a bearer token in an `Authorization` header (`Authorization: Bearer <your-api-key>`).
