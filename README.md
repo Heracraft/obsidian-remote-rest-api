@@ -6,6 +6,10 @@ The [Local REST API with MCP](https://github.com/coddingtonbear/obsidian-local-r
 
 - [What you can do](#what-you-can-do)
 - [Quick start](#quick-start)
+- [Scoped tokens, CLI, and federated credentials](#scoped-tokens-cli-and-federated-credentials)
+  * [Scope syntax](#scope-syntax)
+  * [Built-in CLI and client snippets](#built-in-cli-and-client-snippets)
+  * [Federated credentials (OIDC / JWKS / Ed25519)](#federated-credentials-oidc--jwks--ed25519)
   * [REST API](#rest-api)
   * [MCP clients](#mcp-clients)
     + [Claude Code](#claude-code)
@@ -53,7 +57,7 @@ The API is the plugin's own code, so the [interactive API docs](https://coddingt
 
 ## Quick start
 
-You need Docker with Compose and a folder of notes.
+You need Docker with Compose and a folder of notes. No secrets are required in `.env`.
 
 `compose.yaml`:
 
@@ -61,31 +65,114 @@ You need Docker with Compose and a folder of notes.
 services:
   obsidian-rest:
     image: ghcr.io/heracraft/obsidian-remote-rest-api:latest
+    container_name: obsidian-rest
     restart: unless-stopped
     user: "${UID:-1000}:${GID:-1000}"
     volumes:
       - ${VAULT_DIR}:/vault
+      - rest-data:/data
     ports:
       - "${BIND_IP:-0.0.0.0}:27124:27124"
     environment:
-      API_KEY: ${API_KEY}
+      DATA_DIR: /data
+      PUBLIC_URL: ${PUBLIC_URL:-}
       SUBJECT_ALT_NAMES: ${BIND_IP:-},${SUBJECT_ALT_NAMES:-}
+
+volumes:
+  rest-data:
 ```
 
 `.env`:
 
 ```sh
-API_KEY=<output of: openssl rand -hex 32>
 VAULT_DIR=/home/you/Notes
+PUBLIC_URL=https://notes.example.com
 ```
 
 ```sh
 docker compose up -d
 ```
 
-Keep `.env` out of version control and readable only by you (`chmod 600 .env`).
+The server starts locked (all authenticated routes return `401`) until you mint a scoped token or register a federated issuer with the built-in `obsidian-rest` CLI:
 
-[`examples/compose.sync.yaml`](examples/compose.sync.yaml) runs the API next to [obsidian-headless-sync-docker](https://github.com/Belphemur/obsidian-headless-sync-docker), which keeps the folder in sync with Obsidian Sync.
+```sh
+# Mint a read-only token scoped to Work/ and print a ready-to-paste Claude Code command
+docker exec obsidian-rest obsidian-rest token create \
+  --name claude-work \
+  --scope "viewer:Work/**" \
+  --ttl 30d \
+  --client claude-code
+```
+
+[`examples/compose.sync.yaml`](examples/compose.sync.yaml) runs the API next to the secret-free standalone Obsidian Sync container in [`sync/`](sync/Dockerfile): authenticate once with `docker exec -it obsidian-sync ob-setup` so neither `OBSIDIAN_AUTH_TOKEN` nor `VAULT_PASSWORD` lives in `.env`.
+
+## Scoped tokens, CLI, and federated credentials
+
+Tokens and trusted federated issuers are stored in SQLite WAL (`DATA_DIR/state.db`). Only SHA-256 hashes of opaque tokens (`orra_<id>_<secret>`) are saved; plaintext tokens are printed once on creation. CLI changes take effect on the running server immediately without a restart.
+
+### Scope syntax
+
+Combine comma- or space-separated rules; deny rules (`!pattern`) always win over allow rules. Folder scopes are enforced on direct file reads/writes, directory listings (synthesizing only allowed ancestor folders), search, tag counts, backlinks, outgoing links, `MOVE` link rewrites, event streams, signed URLs, and on-disk symlinks.
+
+| Rule / preset | Grants |
+|---|---|
+| `viewer` / `viewer:<glob>` | `read` (`GET`, search, tags, document map, download URLs) |
+| `editor` / `editor:<glob>` | `read`, `write`, `move` (no delete) |
+| `full` / `full:<glob>` | `read`, `append`, `write`, `move`, `delete`, `delete:permanent`, `events` |
+| `append:<glob>` | Create-if-missing and append (`POST`) only, without reading or overwriting |
+| `delete:<glob>` | Move to trash (`delete:permanent:<glob>` required for `?permanent=true`) |
+| `events:<glob>` | Subscribe to and stream Server-Sent Events |
+| `!<glob>` | Deny path pattern (overrides any allow rule) |
+| `tokens:manage` | Call `/admin/tokens` to mint/list/revoke tokens within an optional `--ceiling`; does not grant vault access |
+
+### Built-in CLI and client snippets
+
+`--client` accepts `claude-code`, `mcp-json`, `cursor`, `claude-desktop`, `curl`, `token-only`, or `json` and fills in `PUBLIC_URL` (or `obsidian-rest config set public-url <url>`) and the new token:
+
+```sh
+# Save the public URL once
+docker exec obsidian-rest obsidian-rest config set public-url https://notes.example.com
+
+# Mint a read + draft-write token excluding private notes
+docker exec obsidian-rest obsidian-rest token create \
+  --name claude-work \
+  --scope "read:Work/**,write:Work/Drafts/**,!Work/Private/**" \
+  --ttl 7d \
+  --client claude-code
+
+# List and revoke tokens (revocation closes active MCP sessions, SSE streams, and signed URLs)
+docker exec obsidian-rest obsidian-rest token list
+docker exec obsidian-rest obsidian-rest token revoke claude-work
+```
+
+To manage tokens from your laptop without `docker exec`, mint a `tokens:manage` token once and pass `--url` / `--admin-token` (or `OBSIDIAN_ADMIN_URL` / `OBSIDIAN_ADMIN_TOKEN`):
+
+```sh
+docker exec obsidian-rest obsidian-rest token create \
+  --name laptop-admin \
+  --scope tokens:manage \
+  --ceiling "editor:Work/**,!Work/Private/**" \
+  --client token-only
+```
+
+An orchestrator (such as `repose`) can hold a ceiling-bounded `tokens:manage` credential and call `POST /admin/tokens` / `DELETE /admin/tokens/:id` to mint and revoke ephemeral grant tokens.
+
+### Federated credentials (OIDC / JWKS / Ed25519)
+
+Instead of storing any shared secret in an orchestrator or identity provider, register its JWKS URL or public key with a scope ceiling and maximum TTL:
+
+```sh
+docker exec obsidian-rest obsidian-rest issuer add \
+  --name repose \
+  --issuer https://repose.run \
+  --audience https://notes.example.com \
+  --jwks-url https://repose.run/.well-known/jwks.json \
+  --subject "project:*" \
+  --ceiling "editor:Work/**,!Work/Private/**" \
+  --max-ttl 1h
+```
+
+The server verifies `EdDSA`, `ES256`, `ES384`, and `RS256` JWTs locally using Node's built-in `crypto`, enforces `iss`, `aud`, `sub`, `exp`, `nbf`, `max-ttl`, `scope` within `ceiling`, and optional `jti` revocation (`obsidian-rest issuer revoke-jti`). When at least one federated issuer is enabled, the server also publishes RFC 9728 metadata at `GET /.well-known/oauth-protected-resource` and sends `WWW-Authenticate: Bearer resource_metadata="..."` on `401`.
 
 ### REST API
 
@@ -117,11 +204,9 @@ To drop `-k`, download the server's certificate authority from `https://<host>:2
 
 Plain HTTP is on port 27123 with `ENABLE_INSECURE_SERVER=true`. Use it behind a reverse proxy that handles TLS, or inside a VPN.
 
-Ports are a per-vault setting, and every vault starts out on the same defaults (27124 for HTTPS, 27123 for HTTP), so enabling the plugin in a second vault that is open at the same time leaves that vault's server unable to start. When a server cannot bind its port, the plugin says so in a notice naming the port and the reason, and logs the error to the developer console. If you miss the notice, **Settings → Local REST API → Server status** shows the same reason next to the affected server and updates when you change its port. Choose a different port in one of the vaults. The plugin never changes a port on its own, since tools integrating with this API may expect the default.
-
 ### MCP clients
 
-The MCP server runs at `https://<host>:27124/mcp/` (or `http://<host>:27123/mcp/` with the HTTP listener on) and requires your API key as a bearer token in an `Authorization` header (`Authorization: Bearer <your-api-key>`).
+The MCP server runs at `https://<host>:27124/mcp/` (or `http://<host>:27123/mcp/` with the HTTP listener on) and requires a bearer token (`Authorization: Bearer <token>`). Run `obsidian-rest token create --name <name> --scope <scope> --client <format>` to print any of the configs below with your URL and scoped token already filled in.
 
 #### Claude Code
 
@@ -203,13 +288,15 @@ The signed URLs the server hands out use the scheme in `X-Forwarded-Proto`, so l
 
 ## Configuration
 
-Every setting is an environment variable. Set `API_KEY`; the rest have defaults.
+Every setting is an environment variable with a default. No secrets are required in `.env`; manage scoped tokens and federated issuers with `obsidian-rest`.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `VAULT_PATH` | `/vault` | The folder to serve. |
-| `API_KEY` | none | The bearer token. Without it the server generates one on first start, logs it once, keeps it in the data directory, and warns at every start. |
-| `DATA_DIR` | `<vault>/.obsidian/plugins/obsidian-remote-rest-api` | Where the generated API key and TLS material are kept. The default sits in the configuration directory, which the API refuses to serve. |
+| `PUBLIC_URL` | none | External base URL (e.g. `https://notes.example.com`) used in CLI MCP snippets and RFC 9728 OAuth metadata. Can also be saved in SQLite via `obsidian-rest config set public-url <url>`. |
+| `API_KEY` | none | Optional legacy static full-access bearer token. Prefer scoped tokens via `obsidian-rest token create`. When unset and no tokens or issuers exist yet, the server starts locked (`401`) instead of logging a generated blanket key. |
+| `API_KEY_FILE` | none | Path to a file (such as a Docker secret) containing the legacy `API_KEY`. Cannot be combined with `API_KEY`. |
+| `DATA_DIR` | `<vault>/.obsidian/plugins/obsidian-remote-rest-api` | Where the SQLite auth database (`state.db`) and TLS material are kept. The default sits in the configuration directory, which the API refuses to serve. |
 | `CONFIG_DIR` | `.obsidian` | The Obsidian configuration directory's name, which the API refuses to read or write. |
 | `PORT` | `27124` | HTTPS port. |
 | `INSECURE_PORT` | `27123` | HTTP port. |

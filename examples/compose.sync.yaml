@@ -1,21 +1,24 @@
-# The API keeps its TLS material in a separate volume (DATA_DIR=/data), so
-# Obsidian Sync does not copy the certificate authority's private key to other
-# devices when SYNC_CONFIGS syncs plugin settings.
+# Secret-free Obsidian Sync + Remote REST API stack.
+#
+# Neither OBSIDIAN_AUTH_TOKEN, VAULT_PASSWORD, nor API_KEY is stored in .env:
+#   1. Start the stack:        docker compose -f examples/compose.sync.yaml up -d
+#   2. Link Obsidian Sync:     docker exec -it obsidian-sync ob-setup
+#   3. Set your public URL:    docker exec obsidian-rest obsidian-rest config set public-url https://notes.example.com
+#   4. Mint a scoped MCP key:  docker exec obsidian-rest obsidian-rest token create --name claude-work --scope "viewer:Work/**" --client claude-code
+#
+# The API keeps its SQLite token store and TLS material in a separate volume
+# (DATA_DIR=/data), so Obsidian Sync does not copy credentials or CA keys to
+# other devices when SYNC_CONFIGS syncs plugin settings.
 
 services:
   obsidian-sync:
-    image: ghcr.io/${GHCR_REPO:-belphemur/obsidian-headless-sync-docker}:latest
+    build:
+      context: ../sync
     container_name: obsidian-sync
+    user: "${PUID:-1000}:${PGID:-1000}"
     environment:
-      # Required
-      OBSIDIAN_AUTH_TOKEN: ${OBSIDIAN_AUTH_TOKEN:?}
-      VAULT_NAME: ${VAULT_NAME:?}
-      # Required if vault uses end-to-end encryption
-      VAULT_PASSWORD: ${VAULT_PASSWORD:-}
-      # File ownership: UID:GID of the host user who should own vault files.
-      PUID: ${PUID:-1000}
-      PGID: ${PGID:-1000}
-      # Optional overrides
+      # Optional non-secret sync settings (auth & E2EE password stay out of env)
+      VAULT_NAME: ${VAULT_NAME:-}
       VAULT_PATH: ${VAULT_PATH:-/vault}
       DEVICE_NAME: ${DEVICE_NAME:-obsidian-docker}
       CONFLICT_STRATEGY: ${CONFLICT_STRATEGY:-merge}
@@ -23,13 +26,15 @@ services:
       FILE_TYPES: ${FILE_TYPES:-}
       SYNC_MODE: ${SYNC_MODE:-}
       SYNC_CONFIGS: ${SYNC_CONFIGS:-}
-      CONFIG_DIR_NAME: ${CONFIG_DIR_NAME:-}
+      CONFIG_DIR_NAME: ${CONFIG_DIR_NAME:-.obsidian}
     volumes:
       - vault:/vault
-      - sync-config:/home/obsidian/.config
+      - sync-config:/home/node/.config
     restart: unless-stopped
+
   obsidian-rest:
     image: ghcr.io/heracraft/obsidian-remote-rest-api:latest
+    container_name: obsidian-rest
     restart: unless-stopped
     user: "${PUID:-1000}:${PGID:-1000}"
     depends_on:
@@ -38,11 +43,11 @@ services:
       - vault:/vault
       - rest-data:/data
     ports:
-      - "${BIND_IP:?}:27124:27124"
+      - "${BIND_IP:-127.0.0.1}:27124:27124"
     environment:
-      API_KEY: ${API_KEY:?}
       DATA_DIR: /data
-      SUBJECT_ALT_NAMES: ${BIND_IP},${SUBJECT_ALT_NAMES:-}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      SUBJECT_ALT_NAMES: ${BIND_IP:-},${SUBJECT_ALT_NAMES:-}
 
 volumes:
   vault:
