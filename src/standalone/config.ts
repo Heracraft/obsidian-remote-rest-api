@@ -31,8 +31,10 @@ export interface StandaloneConfig {
   allowedNetworks: Cidr[] | null;
   /** Settings for the request handler, without the generated parts. */
   settings: LocalRestApiSettings;
-  /** Whether API_KEY came from the environment. */
+  /** Whether API_KEY or API_KEY_FILE came from the environment. */
   apiKeyFromEnvironment: boolean;
+  /** Optional public base URL (e.g. https://notes.example.com) for CLI snippets & OAuth metadata. */
+  publicUrl?: string;
 }
 
 /** What the server persists between runs. */
@@ -77,8 +79,32 @@ export function loadConfig(env: Env = process.env): StandaloneConfig {
     signedUrlTtlSeconds: optionalInteger(env, "SIGNED_URL_TTL_SECONDS"),
     enableConfigDirAccess: boolean(env, "ENABLE_CONFIG_DIR_ACCESS", false),
   };
-  const apiKey = env.API_KEY?.trim();
+  const apiKeyEnv = env.API_KEY?.trim();
+  const apiKeyFile = env.API_KEY_FILE?.trim();
+  if (apiKeyEnv && apiKeyFile) {
+    throw new ConfigError("Set API_KEY or API_KEY_FILE, not both.");
+  }
+  let apiKey = apiKeyEnv;
+  if (apiKeyFile) {
+    try {
+      apiKey = fs.readFileSync(apiKeyFile, "utf8").trim();
+    } catch (error) {
+      throw new ConfigError(`Could not read API_KEY_FILE '${apiKeyFile}': ${String(error)}`);
+    }
+    if (!apiKey) {
+      throw new ConfigError(`API_KEY_FILE '${apiKeyFile}' is empty.`);
+    }
+  }
   if (apiKey) settings.apiKey = apiKey;
+
+  const rawPublicUrl = env.PUBLIC_URL?.trim();
+  let publicUrl: string | undefined;
+  if (rawPublicUrl) {
+    if (!/^https?:\/\/[^/\s]+/i.test(rawPublicUrl)) {
+      throw new ConfigError(`PUBLIC_URL must start with http:// or https://, not '${rawPublicUrl}'.`);
+    }
+    publicUrl = rawPublicUrl.replace(/\/+$/, "");
+  }
 
   if (!settings.enableSecureServer && !settings.enableInsecureServer) {
     throw new ConfigError("Both servers are turned off: set ENABLE_SECURE_SERVER or ENABLE_INSECURE_SERVER to true.");
@@ -115,6 +141,7 @@ export function loadConfig(env: Env = process.env): StandaloneConfig {
     allowedNetworks: networks,
     settings,
     apiKeyFromEnvironment: Boolean(apiKey),
+    publicUrl,
   };
 }
 

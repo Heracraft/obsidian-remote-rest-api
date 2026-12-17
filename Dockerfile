@@ -17,6 +17,8 @@ ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY --from=build /src/dist ./dist
+RUN printf '#!/bin/sh\nexec node /app/dist/cli.js "$@"\n' > /usr/local/bin/obsidian-rest \
+  && chmod +x /usr/local/bin/obsidian-rest
 
 # The folder to serve. Mount it here; nothing else is required. /vault and
 # /data (for DATA_DIR=/data) belong to the node user in the image, so a new

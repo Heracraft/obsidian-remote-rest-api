@@ -10,13 +10,16 @@ import fs from "fs";
 import http from "http";
 import https from "https";
 import path from "path";
-import forge from "node-forge";
 import type { App as ObsidianApp, PluginManifest } from "obsidian";
 
 import RequestHandler from "../requestHandler";
 import { buildServerCertificateChain, generateCryptoSettings, renewServerCertificateIfNeeded } from "../certificates";
 import { configureHttpServerTimeouts } from "../serverTimeouts";
+import { requestBaseUrl } from "../signedUrls";
 import type { CryptoSettings } from "../types";
+import { createAdminRouter } from "./auth/adminRouter";
+import { StandaloneAccessControl } from "./auth/authorizer";
+import { AuthDatabase } from "./auth/db";
 import { ConfigError, loadConfig, readState, writeState, type StandaloneConfig } from "./config";
 import { SharpImageScaler } from "./imageScaler";
 import { checkClient } from "./network";
@@ -63,18 +66,22 @@ async function main(): Promise<void> {
   const state = readState(config.dataDir);
   let stateChanged = false;
 
-  if (!settings.apiKey) {
-    if (state.apiKey) {
-      settings.apiKey = state.apiKey;
-      warnGeneratedKey(path.join(config.dataDir, "data.json"));
-    } else {
-      settings.apiKey = forge.md.sha256.create().update(forge.random.getBytesSync(128)).digest().toHex();
-      state.apiKey = settings.apiKey;
-      stateChanged = true;
-      log(`Generated an API key and saved it to ${path.join(config.dataDir, "data.json")}`);
-      log(`API key: ${settings.apiKey}`);
-      warnGeneratedKey(path.join(config.dataDir, "data.json"));
-    }
+  const authDb = new AuthDatabase(config.dataDir);
+
+  if (!settings.apiKey && state.apiKey && !authDb.hasActiveCredentials()) {
+    settings.apiKey = state.apiKey;
+    warnGeneratedKey(path.join(config.dataDir, "data.json"));
+  }
+
+  const accessControl = new StandaloneAccessControl(authDb, {
+    legacyApiKey: settings.apiKey,
+  });
+
+  if (!settings.apiKey && !authDb.hasActiveCredentials()) {
+    log(
+      "No credentials configured yet; all authenticated routes will return 401 until you create a token " +
+        "(obsidian-rest token create --name <name> --scope viewer --client claude-code) or add a federated issuer.",
+    );
   }
 
   if (settings.enableSecureServer) {
@@ -95,8 +102,23 @@ async function main(): Promise<void> {
     isDesktopOnly: false,
   };
 
+  const getPublicUrl = (req: import("express").Request): string => {
+    const configured = config.publicUrl ?? authDb.getSetting("public_url");
+    if (configured) return configured.replace(/\/+$/, "");
+    return requestBaseUrl(req);
+  };
+
+  const adminRouter = createAdminRouter({
+    accessControl,
+    authorizationHeaderName: settings.authorizationHeaderName,
+    getPublicUrl,
+  });
+
   const handler = new RequestHandler(app as unknown as ObsidianApp, manifest, settings, undefined, {
     imageScaler: new SharpImageScaler(),
+    accessControl,
+    adminRouter,
+    getPublicUrl,
   });
   handler.setupRouter();
 
@@ -158,9 +180,8 @@ async function main(): Promise<void> {
     log(`Received ${signal}, shutting down`);
     stopWatching();
     if (rescan) clearInterval(rescan);
-    handler.mcpHandler.close();
-    handler.operations.dispose();
-    handler.events.dispose();
+    handler.dispose();
+    authDb.close();
     for (const server of servers) {
       server.closeAllConnections();
       server.close();
@@ -176,8 +197,8 @@ async function main(): Promise<void> {
  *  hard to rotate. */
 function warnGeneratedKey(file: string): void {
   console.warn(
-    `[REST API] WARNING: API_KEY is not set, so the server uses the key it generated, kept in ${file}. ` +
-      "Set API_KEY (for example from `openssl rand -hex 32`) to choose and rotate the key yourself.",
+    `[REST API] WARNING: using the legacy generated API key in ${file}. ` +
+      "Create scoped tokens with `obsidian-rest token create` (and remove data.json's apiKey) to replace it.",
   );
 }
 

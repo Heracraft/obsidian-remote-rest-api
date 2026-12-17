@@ -4,7 +4,10 @@
   "private": true,
   "description": "The Obsidian Local REST API and MCP server, run as a standalone container over a folder of markdown notes.",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
+  },
+  "bin": {
+    "obsidian-rest": "./dist/cli.js"
   },
   "scripts": {
     "dev": "node esbuild.config.mjs",
