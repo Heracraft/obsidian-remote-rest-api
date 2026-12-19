@@ -167,7 +167,7 @@ describe("OpenApiSpec", () => {
     ["a tag declared twice", { tags: [{ name: "W" }, { name: "W" }] }, "declared twice"],
   ])("rejects %s", (_label, description, message) => {
     const spec = new OpenApiSpec(openapiYaml);
-    expect(() => spec.add("bad", description as OpenApiDescription)).toThrow(message);
+    expect(() => spec.add("bad", description)).toThrow(message);
     expect(spec.yaml()).toBe(openapiYaml);
   });
 });
