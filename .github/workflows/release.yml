@@ -29,15 +29,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # A tag X.Y.Z publishes X.Y.Z, X.Y and latest; a push to main publishes edge.
+      # A stable tag X.Y.Z publishes X.Y.Z, X.Y and latest; a prerelease tag
+      # such as X.Y.Z-rc.1 publishes only X.Y.Z-rc.1; a push to main publishes edge.
       - id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
             type=edge,branch=main
       - id: push
         uses: docker/build-push-action@v6
@@ -62,6 +63,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          extra_args=()
+          if [[ "${{ github.ref_name }}" == *-* ]]; then
+            extra_args+=(--prerelease)
+          fi
           gh release create "${{ github.ref_name }}" \
             --title "${{ github.ref_name }}" \
-            --notes "$(git tag -l --format='%(contents:body)' '${{ github.ref_name }}')"
+            --notes "$(git tag -l --format='%(contents:body)' '${{ github.ref_name }}')" \
+            "${extra_args[@]}"
